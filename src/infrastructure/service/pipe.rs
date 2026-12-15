@@ -38,6 +38,8 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_CONNECTED: u32 = 535;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(once(0)).collect()
@@ -215,27 +217,37 @@ impl PipeServer {
     /// Wait for a client. Instances are made ahead of it, so clients that arrive while this one is handed on find
     /// one waiting, not a pipe that is "busy".
     pub fn accept(&mut self) -> io::Result<PipeConnection> {
-        while self.idle.len() < IDLE_INSTANCES {
-            match self.instance() {
-                Ok(h) => self.idle.push_back(h),
-                // the first one failing is fatal (a squatter); a later one, the ones there are will do
-                Err(e) if self.idle.is_empty() => return Err(e),
-                Err(_) => break,
+        loop {
+            while self.idle.len() < IDLE_INSTANCES {
+                match self.instance() {
+                    Ok(h) => self.idle.push_back(h),
+                    // the first one failing is fatal (a squatter); a later one, the ones there are will do
+                    Err(e) if self.idle.is_empty() => return Err(e),
+                    Err(_) => break,
+                }
             }
-        }
-        let handle = self.idle.pop_front().expect("filled above");
+            let handle = self.idle.pop_front().expect("filled above");
 
-        // SAFETY: valid pipe handle; blocking connect (null overlapped).
-        let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
-        if connected == 0 {
-            let code = unsafe { GetLastError() };
-            // A client that connected between create and ConnectNamedPipe is fine.
-            if code != ERROR_PIPE_CONNECTED {
-                unsafe { CloseHandle(handle) };
-                return Err(io::Error::from_raw_os_error(code as i32));
+            // SAFETY: valid pipe handle; blocking connect (null overlapped).
+            let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+            if connected == 0 {
+                let code = unsafe { GetLastError() };
+                match code {
+                    // A client that connected between create and ConnectNamedPipe is fine.
+                    ERROR_PIPE_CONNECTED => {}
+                    // One that connected to an idle instance and left before it was reached: on to the next.
+                    ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
+                        unsafe { CloseHandle(handle) };
+                        continue;
+                    }
+                    _ => {
+                        unsafe { CloseHandle(handle) };
+                        return Err(io::Error::from_raw_os_error(code as i32));
+                    }
+                }
             }
+            return Ok(PipeConnection { handle });
         }
-        Ok(PipeConnection { handle })
     }
 }
 
