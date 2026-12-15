@@ -77,7 +77,7 @@ pub fn find(q: &str, o: &SearchOptions) -> Option<SearchResult> {
         *LAST.lock() = Some((key, hits.clone(), error.clone()));
         (hits, error)
     });
-    Some(SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(o.offset).take(o.limit).cloned().collect(), error, capped: false, stamp: None })
+    Some(SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(o.offset).take(o.limit).cloned().collect(), error, capped: false, stamp: None, transient: false })
 }
 
 fn list(dir: &str, o: &SearchOptions) -> (Vec<Hit>, Option<String>) {

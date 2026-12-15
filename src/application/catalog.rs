@@ -147,6 +147,7 @@ impl Catalog {
                 error: None,
                 capped: false,
                 stamp: None,
+                transient: false,
             },
             [only] => {
                 // a listing's version: its stamp, told apart from a rescanned index's (which counts from zero again)
@@ -165,6 +166,7 @@ impl Catalog {
                     error: None,
                     capped: false,
                     stamp: stamp.map(version),
+                    transient: false,
                 };
                 // everything but the page window identifies the ranked order; a distinct field
                 // changes what that order contains, so it must be part of the cache key too.
@@ -274,6 +276,7 @@ impl Catalog {
                     error: None,
                     capped: false,
                     stamp: None,
+                    transient: false,
                 }
             }
         };

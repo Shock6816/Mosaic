@@ -247,9 +247,17 @@ pub struct SearchResult {
     /// folder changed), so the GUI can keep what it shows. `None` for other searches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<u64>,
+    /// `error` says the search could not be asked, not that nothing matched: show what was there, ask again.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub transient: bool,
 }
 
 impl SearchResult {
+    /// The search could not be asked (the service busy or away): not an answer about the files.
+    pub fn unavailable(message: String) -> Self {
+        Self { error: Some(message), transient: true, ..Self::default() }
+    }
+
     pub fn error(message: String, took_ms: u128) -> Self {
         Self {
             took_ms,

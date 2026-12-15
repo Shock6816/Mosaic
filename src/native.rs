@@ -1185,6 +1185,8 @@ struct Ui {
     changes: u64, // the index's change counter when the rows were fetched
     scanning: bool,
     error: Option<String>,
+    /// The last search could not be asked (the service busy): the list on screen is kept and the next poll asks again.
+    retry: bool,
     offered: bool,
     err_polls: u32, // consecutive polls that found the service unreachable
     pages: HashMap<usize, Vec<Row>>,
@@ -1883,6 +1885,7 @@ unsafe fn window(args: Vec<String>) {
             changes: 0,
             scanning: false,
             error: None,
+            retry: false,
             offered: false,
             err_polls: 0,
             pages: HashMap::new(),
@@ -4161,8 +4164,18 @@ impl Ui {
         if !fresh {
             (self.live_cost, self.live_at) = (self.live_at.elapsed(), Instant::now());
         }
+        self.retry = r.transient;
         // a live refresh of a folder nothing changed in: the very rows on screen, so they stay as they are
         if !fresh && r.stamp.is_some() && r.stamp == self.version && r.total == self.matches && r.error.is_none() && args == self.shown {
+            if self.error.take().is_some() {
+                self.invalidate(); // the failure that was showing is over
+            }
+            return;
+        }
+        // a search that could not be asked says nothing about the files: what is on screen stays, and is asked again
+        if r.transient && !fresh {
+            self.error = r.error;
+            self.invalidate();
             return;
         }
         self.version = r.stamp;
@@ -4380,7 +4393,7 @@ impl Ui {
         self.poll_y = self.y;
         let gap = if self.fast.is_some() { self.live_cost } else { (self.live_cost * 8).max(Duration::from_secs(2)) };
         let due = self.live_at.elapsed() >= gap;
-        if (count != self.objects || changes != self.changes || meta) && (self.guest || !self.typing) && self.press.is_none() && !scrolling && due {
+        if (count != self.objects || changes != self.changes || meta || self.retry) && (self.guest || !self.typing) && self.press.is_none() && !scrolling && due {
             self.meta_gen = crate::metadata::generation();
             (self.objects, self.changes) = (count, changes); // `done` skips a result that's the same as before
             self.run(true);
