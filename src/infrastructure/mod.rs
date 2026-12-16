@@ -7,5 +7,6 @@ pub mod fileops;
 pub mod icons;
 pub mod indexing;
 pub mod locked_dir;
+pub mod scan_plan;
 pub mod ntfs;
 pub mod service;
