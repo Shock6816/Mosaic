@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 
+use super::scan_plan::{self, InProgress};
 use crate::application::{Catalog, IndexStatus, SearchIndex};
 use crate::infrastructure::cache;
 use crate::infrastructure::ntfs::{
@@ -21,6 +22,40 @@ use crate::infrastructure::ntfs::{
 /// position minutes old, so a crash costs a short replay, never the rescan a wrapped journal (~8 h of a busy
 /// disk) forces.
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(300);
+
+#[cfg(test)]
+mod scan_bench {
+    /// How long a full scan of every drive takes, nothing saved. From an administrator's terminal:
+    /// `$env:MOSAIC_SCAN='serial'` (or `'parallel'`), then
+    /// `cargo test --release --bin mosaic-wrapper bench_full_scan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_full_scan() {
+        use super::*;
+        let parallel = std::env::var("MOSAIC_SCAN").as_deref() != Ok("serial");
+        let volumes: Vec<_> = ntfs_fixed_drives().into_iter().map(|drive| scan_plan::Volume { drive, disks: scan_plan::disks_of(drive), used: scan_plan::used_on(drive) }).collect();
+        for v in &volumes {
+            println!("BENCH {}: on disks {:?}, {} GB used", v.drive, v.disks, v.used >> 30);
+        }
+        let stages = scan_plan::plan(&volumes, parallel);
+        println!("BENCH {} {stages:?}", if parallel { "parallel" } else { "serial" });
+        let began = std::time::Instant::now();
+        scan_plan::run(
+            stages,
+            SCANS_AT_ONCE,
+            |drive| {
+                let t = std::time::Instant::now();
+                let r = scan_volume(drive, &AtomicUsize::new(0)).map(|v| v.index.len());
+                (r, t.elapsed())
+            },
+            |drive, (r, took)| match r {
+                Ok(n) => println!("BENCH {drive}: {n} entries in {:.1} s", took.as_secs_f64()),
+                Err(e) => println!("BENCH {drive}: failed ({e})"),
+            },
+        );
+        println!("BENCH total {:.1} s", began.elapsed().as_secs_f64());
+    }
+}
 
 /// What [`save_caches`] saves, set once the volumes are online.
 static SAVER: OnceLock<(Arc<RwLock<Catalog>>, Vec<IndexedVolume>)> = OnceLock::new();
@@ -47,10 +82,8 @@ pub struct Indexer {
     phase: Arc<RwLock<Phase>>,
     /// Entries committed from volumes already finished.
     committed: Arc<AtomicUsize>,
-    /// Running entry count of the volume currently being scanned.
-    progress: Arc<AtomicUsize>,
-    /// Label of the volume currently being scanned.
-    scanning: Arc<RwLock<String>>,
+    /// The volumes being read right now (several, when they are on different disks), with their entry counts so far.
+    reading: Arc<InProgress>,
     drives: Arc<RwLock<Vec<char>>>,
     watchers: Arc<Mutex<Vec<UsnWatcher>>>,
 }
@@ -67,8 +100,7 @@ impl Indexer {
             catalog: Arc::new(RwLock::new(Catalog::default())),
             phase: Arc::new(RwLock::new(Phase::Indexing)),
             committed: Arc::new(AtomicUsize::new(0)),
-            progress: Arc::new(AtomicUsize::new(0)),
-            scanning: Arc::new(RwLock::new(String::new())),
+            reading: Arc::default(),
             drives: Arc::new(RwLock::new(Vec::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
         }
@@ -86,8 +118,7 @@ impl Indexer {
         let catalog = self.catalog.clone();
         let phase = self.phase.clone();
         let committed = self.committed.clone();
-        let progress = self.progress.clone();
-        let scanning = self.scanning.clone();
+        let reading = self.reading.clone();
         let drives_slot = self.drives.clone();
         let watchers = self.watchers.clone();
 
@@ -107,14 +138,11 @@ impl Indexer {
             let mut content_current = crate::contentindex::take_done();
             let mut last_error = String::new();
 
-            for drive in drives {
-                *scanning.write() = format!("{drive}:");
-                progress.store(0, Ordering::Relaxed);
-                let serial = volume_serial(drive);
-
-                let outcome = bring_volume_online(drive, serial, &progress, &content_tx);
+            // What a finished volume goes through, on this thread one at a time, whichever order they finish in.
+            let mut finished = |drive: char, outcome: Result<OnlineVolume, String>| {
                 match outcome {
                     Ok(volume) => {
+                        let serial = volume.serial;
                         content_current &= volume.replayed;
                         let count = volume.index.len();
                         // A fresh scan is saved before publishing so a cache exists immediately. A loaded one isn't
@@ -136,19 +164,34 @@ impl Indexer {
                             volume.resume_usn,
                             Some(content_tx.clone()),
                         ));
+                        // no longer "being read" before it counts as committed, so a concurrent status()
+                        // (committed + reading) can't count this volume twice
+                        reading.end(drive);
                         committed.fetch_add(count, Ordering::Relaxed);
-                        // Clear `progress` immediately so a concurrent status()
-                        // (committed + progress) can't briefly count this volume
-                        // twice while progress still holds its just-committed count.
-                        progress.store(0, Ordering::Relaxed);
                         indexed.push(IndexedVolume { drive, serial });
                     }
-                    Err(e) => last_error = e,
+                    Err(e) => {
+                        reading.end(drive);
+                        last_error = e;
+                    }
+                }
+            };
+
+            // Cached volumes first, one after another: they take seconds. What has no usable cache is scanned.
+            let mut to_scan = Vec::new();
+            for drive in drives {
+                let progress = reading.begin(drive);
+                match load_cached(drive, &progress, &content_tx) {
+                    Some(volume) => finished(drive, Ok(volume)),
+                    None => {
+                        reading.end(drive);
+                        to_scan.push(scan_plan::Volume { drive, disks: scan_plan::disks_of(drive), used: scan_plan::used_on(drive) });
+                    }
                 }
             }
+            let stages = scan_plan::plan(&to_scan, scan_plan::parallel());
+            scan_plan::run(stages, SCANS_AT_ONCE, |drive| scan_volume(drive, &reading.begin(drive)), &mut finished);
 
-            *scanning.write() = String::new();
-            progress.store(0, Ordering::Relaxed);
             *phase.write() = if indexed.is_empty() {
                 // The usual cause now is an unelevated GUI with no service to
                 // read the volumes for it — point at both ways out.
@@ -188,15 +231,11 @@ impl Indexer {
 
     /// Current status snapshot for the UI / IPC.
     pub fn status(&self) -> IndexStatus {
-        let count = self.committed.load(Ordering::Relaxed) + self.progress.load(Ordering::Relaxed);
+        let count = self.committed.load(Ordering::Relaxed) + self.reading.entries();
         let mut s = match &*self.phase.read() {
             Phase::Indexing => {
-                let scanning = self.scanning.read();
-                let volume = if scanning.is_empty() {
-                    "volumes".to_string()
-                } else {
-                    scanning.clone()
-                };
+                let reading = self.reading.label();
+                let volume = if reading.is_empty() { "volumes".to_string() } else { reading };
                 IndexStatus::indexing(volume, count)
             }
             Phase::Ready => IndexStatus::ready(self.volume_label(), count),
@@ -222,55 +261,57 @@ impl Indexer {
     }
 }
 
+/// Full scans running at the same time, at most: each holds its index in memory while it is built.
+const SCANS_AT_ONCE: usize = 4;
+
 /// A volume brought online, with the journal position to resume the watcher.
 struct OnlineVolume {
     /// Loaded from the cache and caught up from the journal (every change since reported to the content index),
     /// rather than scanned from scratch.
     replayed: bool,
+    serial: u32,
     index: SearchIndex,
     journal_id: u64,
     resume_usn: Option<i64>,
 }
 
-/// Load a volume from cache and catch it up, or scan its MFT from scratch.
-fn bring_volume_online(
+/// A volume from its cached index, caught up from the journal; `None` when it has to be scanned.
+fn load_cached(
     drive: char,
-    serial: u32,
     progress: &AtomicUsize,
     sink: &std::sync::mpsc::Sender<super::ntfs::ChangeEvent>,
-) -> Result<OnlineVolume, String> {
-    // Fast path: a valid cached index we can replay forward.
-    if let Some(snapshot) = cache::load(drive) {
-        if snapshot.volume_serial == serial {
-            let journal_id = snapshot.journal_id;
-            let mut recs = snapshot.recs;
-            crate::application::index::drop_orphans(&mut recs);
-            let mut index = SearchIndex::from_parts(drive, recs, snapshot.names);
-            for frame in &snapshot.log {
-                index.replay(cache::changes(frame)); // a frame at a time: the whole log decoded is 100+ MB
-            }
-            progress.store(index.len(), Ordering::Relaxed);
-            if let CatchUp::Caught { next_usn } =
-                catch_up(drive, journal_id, snapshot.next_usn, &mut index, Some(sink))
-            {
-                return Ok(OnlineVolume {
-                    replayed: true,
-                    index,
-                    journal_id,
-                    resume_usn: Some(next_usn),
-                });
-            }
-        }
+) -> Option<OnlineVolume> {
+    let serial = volume_serial(drive);
+    let snapshot = cache::load(drive)?;
+    if snapshot.volume_serial != serial {
+        return None;
     }
+    let journal_id = snapshot.journal_id;
+    let mut recs = snapshot.recs;
+    crate::application::index::drop_orphans(&mut recs);
+    let mut index = SearchIndex::from_parts(drive, recs, snapshot.names);
+    for frame in &snapshot.log {
+        index.replay(cache::changes(frame)); // a frame at a time: the whole log decoded is 100+ MB
+    }
+    progress.store(index.len(), Ordering::Relaxed);
+    match catch_up(drive, journal_id, snapshot.next_usn, &mut index, Some(sink)) {
+        CatchUp::Caught { next_usn } => Some(OnlineVolume { replayed: true, serial, index, journal_id, resume_usn: Some(next_usn) }),
+        _ => None,
+    }
+}
 
-    // Full scan. Capture the journal position first so any change during the
-    // scan is replayed (idempotently) on the next load rather than lost.
+/// A volume from a scan of its MFT.
+fn scan_volume(drive: char, progress: &AtomicUsize) -> Result<OnlineVolume, String> {
+    // Capture the journal position first so any change during the scan is replayed (idempotently) on the next load
+    // rather than lost.
+    let serial = volume_serial(drive);
     let journal = journal_state(drive);
     let mut reader = MftReader::open(drive).map_err(|e| e.to_string())?;
     let index = SearchIndex::build_from(&mut reader, progress).map_err(|e| e.to_string())?;
 
     Ok(OnlineVolume {
         replayed: false,
+        serial,
         index,
         journal_id: journal.map(|j| j.journal_id).unwrap_or(0),
         resume_usn: journal.map(|j| j.next_usn),
