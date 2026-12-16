@@ -396,6 +396,7 @@ save.open=Vula
 save.select=Khetha ifolda
 save.folder_label=Ifolda:
 save.not_found=I-{name} ayitholakalanga.
+menu.parallel_scan=Faka inkomba kumadiski ahlukene ngasikhathi sinye
 menu.explorer=Sebenzisa i-Mosaic esikhundleni se-Explorer
 menu.file_windows=Sebenzisa i-Mosaic kumawindi okuLondoloza nokuVula
 explorer.verb=Vula ku-Mosaic

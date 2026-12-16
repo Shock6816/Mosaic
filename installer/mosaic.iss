@@ -23,12 +23,19 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 
+[Tasks]
+Name: "parallelscan"; Description: "Index separate physical disks in parallel (faster first indexing)"; GroupDescription: "Indexing:"
+
 [Files]
 ; the unstamped base; the first [Run] step turns it into the four named exes (native::dist) with the chosen icons, then it is deleted
 Source: "..\dist\mosaic-base.exe"; DestDir: "{app}"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\prev\*.bmp"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Registry]
+; read by the index service before its first scan; Tools > Index separate disks in parallel changes it later. A silent
+; run is an update: it leaves the choice as it is.
+Root: HKLM; Subkey: "SOFTWARE\Mosaic"; ValueName: "ParallelScan"; ValueType: dword; ValueData: "1"; Tasks: parallelscan; Check: not WizardSilent; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM; Subkey: "SOFTWARE\Mosaic"; ValueName: "ParallelScan"; ValueType: dword; ValueData: "0"; Tasks: not parallelscan; Check: not WizardSilent; Flags: uninsdeletevalue uninsdeletekeyifempty
 ; Tools > File windows… starts mosaic-dialogs.exe with Windows; gone with the app
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Mosaic Save window"; ValueType: none; Flags: uninsdeletevalue dontcreatekey
 ; Tools > Use Mosaic instead of Explorer: folders, drives and Win+E open Mosaic; gone with the app

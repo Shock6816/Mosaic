@@ -396,6 +396,7 @@ save.open=Ашу
 save.select=Қалтаны таңдау
 save.folder_label=Қалта:
 save.not_found={name} табылмады.
+menu.parallel_scan=Бөлек дискілерді параллель индекстеу
 menu.explorer=Explorer орнына Mosaic пайдалану
 menu.file_windows=Сақтау және Ашу терезелері үшін Mosaic пайдалану
 explorer.verb=Mosaic-те ашу

@@ -396,6 +396,7 @@ save.open=Avaa
 save.select=Valitse kansio
 save.folder_label=Kansio:
 save.not_found=Kohdetta {name} ei löytynyt.
+menu.parallel_scan=Indeksoi erilliset levyt rinnakkain
 menu.explorer=Käytä Mosaicia Resurssienhallinnan sijaan
 menu.file_windows=Käytä Mosaicia Tallenna- ja Avaa-ikkunoissa
 explorer.verb=Avaa Mosaicissa

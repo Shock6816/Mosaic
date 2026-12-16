@@ -396,6 +396,7 @@ save.open=Megnyitás
 save.select=Mappa kiválasztása
 save.folder_label=Mappa:
 save.not_found={name} nem található.
+menu.parallel_scan=Külön lemezek párhuzamos indexelése
 menu.explorer=Mosaic használata az Intéző helyett
 menu.file_windows=Mosaic használata a Mentés és Megnyitás ablakokhoz
 explorer.verb=Megnyitás a Mosaicban

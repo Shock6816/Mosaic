@@ -396,6 +396,7 @@ save.open=Fungua
 save.select=Chagua folda
 save.folder_label=Folda:
 save.not_found={name} haikupatikana.
+menu.parallel_scan=Weka faharasa ya diski tofauti sambamba
 menu.explorer=Tumia Mosaic badala ya Explorer
 menu.file_windows=Tumia Mosaic kwa madirisha ya Hifadhi na Fungua
 explorer.verb=Fungua katika Mosaic

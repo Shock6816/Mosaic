@@ -400,6 +400,7 @@ save.open=Open
 save.select=Select folder
 save.folder_label=Folder:
 save.not_found={name} wasn't found.
+menu.parallel_scan=Index separate disks in parallel
 menu.explorer=Use Mosaic instead of Explorer
 menu.file_windows=Use Mosaic for Save and Open windows
 explorer.verb=Open in Mosaic

@@ -8109,6 +8109,8 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             (t("menu.explorer").into(), String::new(), save::explorer_on()),
             (t("menu.file_windows").into(), String::new(), save::on()),
             (format!("{}…", t("apps.title")), String::new(), false),
+            sep(),
+            (t("menu.parallel_scan").into(), String::new(), crate::infrastructure::scan_plan::parallel()),
         ],
         _ => vec![(t("menu.about").into(), String::new(), false), (format!("{}…", t("menu.check_updates")), String::new(), false), (t("menu.auto_updates").into(), String::new(), crate::update::prefs().check)],
     };
@@ -8203,6 +8205,13 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             save::set_rules(save::rules()); // saves the on/off
         }
         (4, 4) => apps::open(main),
+        (4, 6) => {
+            // the machine's setting (the service's scans read it): one admin prompt, waited for off the window's thread
+            let arg = if crate::infrastructure::scan_plan::parallel() { "--svc-scan-serial" } else { "--svc-scan-parallel" };
+            std::thread::spawn(move || {
+                let _ = crate::infrastructure::elevation::run_elevated(arg);
+            });
+        }
         (5, 0) => show_about(main),
         (5, 1) => check_updates(main),
         (5, 2) => {

@@ -478,6 +478,8 @@ fn admin(arg: &str) -> i32 {
         "--svc-uninstall" => scm::uninstall(),
         "--svc-start" => scm::start(),
         "--svc-stop" => scm::stop(),
+        "--svc-scan-parallel" => infrastructure::scan_plan::set_parallel(true),
+        "--svc-scan-serial" => infrastructure::scan_plan::set_parallel(false),
         _ => return 2,
     };
     i32::from(r.is_err())

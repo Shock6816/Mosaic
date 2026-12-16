@@ -397,6 +397,7 @@ save.open=Otevřít
 save.select=Vybrat složku
 save.folder_label=Složka:
 save.not_found={name} nebyl nalezen.
+menu.parallel_scan=Indexovat samostatné disky paralelně
 menu.explorer=Používat Mosaic místo Průzkumníka
 menu.file_windows=Používat Mosaic pro okna Uložit a Otevřít
 explorer.verb=Otevřít v Mosaicu

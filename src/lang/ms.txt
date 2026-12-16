@@ -395,6 +395,7 @@ save.open=Buka
 save.select=Pilih folder
 save.folder_label=Folder:
 save.not_found={name} tidak ditemui.
+menu.parallel_scan=Indeks cakera berasingan secara selari
 menu.explorer=Guna Mosaic dan bukan Explorer
 menu.file_windows=Guna Mosaic untuk tetingkap Simpan dan Buka
 explorer.verb=Buka dalam Mosaic
