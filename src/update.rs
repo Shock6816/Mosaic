@@ -1,4 +1,4 @@
-//! Updates: the newest release of FrCynda/Mosaic on GitHub, looked up with the curl.exe Windows ships, now and
+//! Updates: the newest release of Shock6816/Mosaic on GitHub (this fork; upstream's would undo its changes), looked up with the curl.exe Windows ships, now and
 //! every few hours. What the user chose about it (remind later, skip a version, never check) is kept in
 //! `%LOCALAPPDATA%\Mosaic\update.json`. The window that shows it all is `native_update.rs`.
 
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const API: &str = "https://api.github.com/repos/FrCynda/Mosaic/releases/latest";
+const API: &str = "https://api.github.com/repos/Shock6816/Mosaic/releases/latest";
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -141,12 +141,15 @@ fn curl(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn fetch() -> Option<Info> {
-    let v: serde_json::Value = serde_json::from_slice(&curl(&["-H", "Accept: application/vnd.github+json", API])?).ok()?;
+    parse(&serde_json::from_slice(&curl(&["-H", "Accept: application/vnd.github+json", API])?).ok()?)
+}
+
+fn parse(v: &serde_json::Value) -> Option<Info> {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let asset = v["assets"].as_array()?.iter().find(|a| a["name"] == "MosaicSetup.exe");
     let field = |k: &str| asset.and_then(|a| a[k].as_str()).unwrap_or_default().to_string();
     // only our own repository's release downloads are ever run; the version names a file, so only plain characters
-    let installer = Some(field("browser_download_url")).filter(|u| u.starts_with("https://github.com/FrCynda/Mosaic/releases/download/")).unwrap_or_default();
+    let installer = Some(field("browser_download_url")).filter(|u| u.starts_with("https://github.com/Shock6816/Mosaic/releases/download/")).unwrap_or_default();
     let version: String = s("tag_name").trim_start_matches(['v', 'V']).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
     Some(Info { version, notes: plain(&s("body")), installer, page: s("html_url"), date: s("published_at").chars().take(10).collect(), sha256: field("digest").trim_start_matches("sha256:").to_lowercase() })
 }
@@ -252,6 +255,17 @@ mod tests {
         assert!(!newer("1.0.0", "1.0.0"));
         assert!(!newer("1.0", "1.0.0"));
         assert!(!newer("0.9.9", "1.0.0"));
+    }
+
+    #[test]
+    fn only_this_forks_releases_are_installed() {
+        let from = |repo: &str| {
+            let url = format!("https://github.com/{repo}/releases/download/v9.0.0/MosaicSetup.exe");
+            parse(&serde_json::json!({"tag_name": "v9.0.0", "assets": [{"name": "MosaicSetup.exe", "browser_download_url": url}]})).unwrap().installer
+        };
+        assert!(API.starts_with("https://api.github.com/repos/Shock6816/Mosaic/"));
+        assert!(!from("Shock6816/Mosaic").is_empty());
+        assert!(from("FrCynda/Mosaic").is_empty());
     }
 
     #[test]
