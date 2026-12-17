@@ -84,7 +84,7 @@ pub fn office_text(path: &str, ext: &str) -> Option<String> {
         "xlsx" | "xlsm" => read(&mut z, "xl/sharedStrings.xml").unwrap_or_default(),
         "odt" | "ods" | "odp" => read(&mut z, "content.xml").unwrap_or_default(),
         "pptx" | "pptm" => {
-            let mut names: Vec<String> = z.file_names().filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml")).map(String::from).collect();
+            let mut names: Vec<String> = z.file_names().filter_map(Result::ok).filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml")).map(|n| n.into_owned()).collect();
             names.sort_by_key(|n| n.trim_start_matches("ppt/slides/slide").trim_end_matches(".xml").parse::<u32>().unwrap_or(0));
             names.iter().filter_map(|n| read(&mut z, n)).collect::<Vec<_>>().join("\n\n")
         }
@@ -307,6 +307,22 @@ mod tests {
 
         let text = office_text(path.to_str().unwrap(), "docx").unwrap();
         assert!(text.contains("hello docx"), "got: {text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_text_finds_pptx_slides_by_name_in_number_order() {
+        let dir = std::env::temp_dir().join(format!("extract_pptx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.pptx");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, text) in [("ppt/slides/slide10.xml", "tenth"), ("ppt/notes.xml", "not a slide"), ("ppt/slides/slide2.xml", "second")] {
+            z.start_file::<_, ()>(name, Default::default()).unwrap();
+            std::io::Write::write_all(&mut z, format!("<a:t>{text}</a:t>").as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+
+        assert_eq!(office_text(path.to_str().unwrap(), "pptx").unwrap(), "second\n\ntenth");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
