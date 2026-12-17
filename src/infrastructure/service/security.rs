@@ -2,7 +2,6 @@
 //! every volume, so the pipe must let a *non-elevated* user connect while
 //! excluding anonymous/remote callers.
 
-use std::iter::once;
 use std::mem::size_of;
 use std::ptr;
 
@@ -34,7 +33,7 @@ unsafe impl Send for PipeSecurity {}
 impl PipeSecurity {
     /// Build the pipe security from the fixed SDDL.
     pub fn new() -> Result<Self, String> {
-        let wide: Vec<u16> = PIPE_SDDL.encode_utf16().chain(once(0)).collect();
+        let wide = crate::wz(PIPE_SDDL);
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `wide` is a valid null-terminated SDDL string; `descriptor` is
         // a valid out-pointer the call fills with a LocalAlloc'd descriptor.

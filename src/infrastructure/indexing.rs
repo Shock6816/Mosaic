@@ -251,7 +251,7 @@ impl Indexer {
     fn volume_label(&self) -> String {
         let drives = self.drives.read();
         if drives.is_empty() {
-            return "—".into();
+            return "-".into();
         }
         drives
             .iter()

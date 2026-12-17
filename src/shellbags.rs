@@ -66,9 +66,7 @@ impl Drop for Key {
         unsafe { RegCloseKey(self.0) };
     }
 }
-fn wz(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
+use crate::wz;
 impl Key {
     fn open(root: HKEY, sub: &str, write: bool) -> Option<Key> {
         let mut k = null_mut();
@@ -437,11 +435,10 @@ pub struct Places {
 
 /// The user's own folder, Desktop and known folders, as the shell has them.
 pub fn places() -> Places {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::*;
     let get = |id| unsafe {
-        SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok().map(|p| {
+        SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(|p| {
             let s = p.to_string().unwrap_or_default();
             CoTaskMemFree(Some(p.0 as _));
             s

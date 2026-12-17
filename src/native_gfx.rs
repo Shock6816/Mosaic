@@ -3,12 +3,12 @@
 
 use std::ffi::c_void;
 
-use windows61::core::{w, Result, PCWSTR};
-use windows61::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
-use windows61::Win32::Graphics::Direct2D::Common::*;
-use windows61::Win32::Graphics::Direct2D::*;
-use windows61::Win32::Graphics::DirectWrite::*;
-use windows61::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 use windows_sys::Win32::Foundation::RECT;
 
@@ -158,12 +158,36 @@ pub struct Canvas {
     round: Option<ID2D1StrokeStyle>,
     pub gen: u32,
     kept: bool,                     // let go of (`release`): the next target keeps `gen`, so the bitmaps stand
-    pub banded: bool,               // drawn a piece at a time ([`Canvas::banded`])
     clip: RECT,                     // the piece being drawn ([`Canvas::shows`])
-    mem: Option<Mem>,               // what a banded canvas draws into, `dc_rt` bound to it
+    mem: Option<Mem>,               // what a `gdi` canvas draws into, `dc_rt` bound to it
+    gdi: bool,                      // no monitor plugged in ([`headless`]): drawn whole into `mem`, then copied out
 }
 
-/// A memory DC with a bitmap of its own, `w`×`h`: a banded canvas's pieces are drawn there, then copied out.
+/// No monitor plugged in (a PC used only over Chrome Remote Desktop): the desktop's adapter has no active monitor.
+/// There a window render target's frames never reach the screen (GDI's do), so canvases draw into a bitmap instead.
+/// Asked once: plugging a monitor in later keeps the bitmap path until the next start, which still draws fine.
+fn headless() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP};
+    static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *H.get_or_init(|| unsafe {
+        let new = || DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..std::mem::zeroed() };
+        let (mut i, mut attached) = (0, false);
+        let mut a = new();
+        while EnumDisplayDevicesW(std::ptr::null(), i, &mut a, 0) != 0 {
+            if a.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0 {
+                attached = true;
+                let mut m = new();
+                if EnumDisplayDevicesW(a.DeviceName.as_ptr(), 0, &mut m, 0) != 0 && m.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+                    return false;
+                }
+            }
+            (i, a) = (i + 1, new());
+        }
+        attached // nothing attached at all: no answer, so the usual path
+    })
+}
+
+/// A memory DC with a bitmap of its own, `w`×`h`: a `gdi` canvas is drawn there, then copied out.
 /// Bound once: binding a DC render target costs its next `BeginDraw` ~2 ns a pixel (it reads the DC in), and a
 /// window's paint DC is new at every paint.
 struct Mem {
@@ -189,55 +213,7 @@ impl Canvas {
     pub fn new(hwnd: *mut c_void, gfx: &Gfx) -> Canvas {
         let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
         let round = unsafe { gfx.d2.CreateStrokeStyle(&props, None).ok() };
-        Canvas { hwnd, d2: gfx.d2.clone(), rt: None, dc_rt: None, brush: None, accent: None, round, gen: 0, kept: false, banded: false, clip: RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX }, mem: None }
-    }
-
-    /// A canvas for a window mostly covered by its child windows (the main window): drawn one piece of what's
-    /// left at a time ([`Canvas::begin_band`]), into a buffer the biggest piece's size. A whole-window target would
-    /// hold a window-sized buffer (8 MB at 1920x1080) for the header, status bar and gaps between the panes.
-    pub fn banded(hwnd: *mut c_void, gfx: &Gfx) -> Canvas {
-        Canvas { banded: true, ..Canvas::new(hwnd, gfx) }
-    }
-
-    /// The pieces of the window `dc` (from `BeginPaint`) paints: its update region, less the child windows.
-    pub fn bands(&self, dc: *mut c_void, paint: &RECT) -> Vec<RECT> {
-        use windows_sys::Win32::Graphics::Gdi::*;
-        let mut out = Vec::new();
-        unsafe {
-            let rgn = CreateRectRgn(0, 0, 0, 0);
-            if GetRandomRgn(dc, rgn, 4) == 1 {
-                // SYSRGN: screen coordinates
-                let mut o = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-                ClientToScreen(self.hwnd, &mut o);
-                OffsetRgn(rgn, -o.x, -o.y);
-                let n = GetRegionData(rgn, 0, std::ptr::null_mut());
-                let mut buf = vec![0u64; (n as usize).div_ceil(8)];
-                if n > 0 && GetRegionData(rgn, n, buf.as_mut_ptr().cast()) == n {
-                    let d = &*(buf.as_ptr() as *const RGNDATA);
-                    let rects = std::slice::from_raw_parts(d.Buffer.as_ptr() as *const RECT, d.rdh.nCount as usize);
-                    out.extend(rects.iter().filter(|r| r.right > r.left && r.bottom > r.top));
-                }
-            }
-            DeleteObject(rgn);
-        }
-        if out.is_empty() && paint.right > paint.left && paint.bottom > paint.top {
-            out.push(*paint);
-        }
-        // Each piece costs a bind and a copy (~0.6 ms, what painting ~300k pixels costs): pieces near each other
-        // are drawn as one, as long as that spares more than it paints over (the children cut it from the screen).
-        let area = |r: &RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-        let mut merged: Vec<RECT> = Vec::new();
-        for r in out {
-            if let Some(m) = merged.last_mut() {
-                let u = RECT { left: m.left.min(r.left), top: m.top.min(r.top), right: m.right.max(r.right), bottom: m.bottom.max(r.bottom) };
-                if area(&u) - area(m) - area(&r) <= 1 << 18 {
-                    *m = u;
-                    continue;
-                }
-            }
-            merged.push(r);
-        }
-        merged
+        Canvas { hwnd, d2: gfx.d2.clone(), rt: None, dc_rt: None, brush: None, accent: None, round, gen: 0, kept: false, clip: RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX }, mem: None, gdi: headless() }
     }
 
     /// Draw the piece `r` (client coordinates) of the window, with the window's own coordinates; then
@@ -268,8 +244,8 @@ impl Canvas {
                     return false;
                 }
                 let m = Mem { dc, bmp, old: SelectObject(dc, bmp), w, h };
-                let b = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-                if self.dc_rt.as_ref().unwrap().BindDC(windows61::Win32::Graphics::Gdi::HDC(m.dc), &b).is_err() {
+                let b = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                if self.dc_rt.as_ref().unwrap().BindDC(windows::Win32::Graphics::Gdi::HDC(m.dc), &b).is_err() {
                     return false;
                 }
                 self.mem = Some(m);
@@ -317,8 +293,8 @@ impl Canvas {
                 self.dc_rt = Some(rt);
             }
             let rt = self.dc_rt.as_ref().unwrap();
-            let r = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-            if rt.BindDC(windows61::Win32::Graphics::Gdi::HDC(dc), &r).is_err() {
+            let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+            if rt.BindDC(windows::Win32::Graphics::Gdi::HDC(dc), &r).is_err() {
                 return false;
             }
             rt.BeginDraw();
@@ -337,13 +313,13 @@ impl Canvas {
     /// Let go of the pixels (the target's buffer, as big as the window, on the CPU): made again at the next draw.
     /// The bitmaps made on it stay good: a software target's draw on any other of the same factory.
     pub fn release(&mut self) {
-        self.kept |= self.rt.is_some() || self.banded && self.dc_rt.is_some();
+        self.kept |= self.rt.is_some() || self.gdi && self.dc_rt.is_some();
         (self.rt, self.dc_rt, self.brush, self.accent, self.mem) = (None, None, None, None, None);
     }
 
     /// Make (or resize) the render target. False when there is none to draw with.
     pub fn ensure(&mut self) -> bool {
-        if self.banded {
+        if self.gdi {
             if self.dc_rt.is_none() {
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -399,6 +375,14 @@ impl Canvas {
     }
 
     pub fn begin(&mut self) -> bool {
+        if self.gdi {
+            // the whole window as one piece ([`Self::end`] copies it out)
+            let mut c: RECT = unsafe { std::mem::zeroed() };
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut c) };
+            c.right = c.right.max(1);
+            c.bottom = c.bottom.max(1);
+            return self.begin_band(&c);
+        }
         if !self.ensure() {
             return false;
         }
@@ -407,6 +391,14 @@ impl Canvas {
     }
 
     pub fn end(&mut self) {
+        if self.gdi {
+            unsafe {
+                let dc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
+                self.end_band(dc);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(self.hwnd, dc);
+            }
+            return;
+        }
         let Some(rt) = &self.rt else { return };
         if let Err(e) = unsafe { rt.EndDraw(None, None) } {
             if e.code() == D2DERR_RECREATE_TARGET {
@@ -662,7 +654,7 @@ mod tests {
     #[test]
     fn bitmap_outlives_its_software_target() {
         unsafe {
-            use windows61::Win32::Graphics::Gdi::*;
+            use windows::Win32::Graphics::Gdi::*;
             let f = factory().unwrap();
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -674,7 +666,7 @@ mod tests {
             let dc = CreateCompatibleDC(None);
             let bm = CreateCompatibleBitmap(GetDC(None), 64, 64);
             SelectObject(dc, bm.into());
-            let r = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
+            let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
             let a = f.CreateDCRenderTarget(&props).unwrap();
             a.BindDC(dc, &r).unwrap();
             let px = vec![255u8; 16 * 16 * 4];

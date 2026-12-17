@@ -205,7 +205,8 @@ Space means **AND**. Everything below can be combined, grouped and negated.
 | Function | Examples |
 |---|---|
 | `ext:` | `ext:pdf` · `ext:jpg;png;gif` |
-| `size:` | `size:>100mb` · `size:<=4kb` · `size:1mb..1gb` |
+| `audio:` `video:` `pic:` `doc:` `zip:` `exe:` `code:` | `zip: backup` · `pic: size:>10mb` (the type filters' extensions) |
+| `size:` | `size:>100mb` · `size:<=4kb` · `size:1mb..1gb` · `size:empty` `tiny` `small` `medium` `large` `huge` `gigantic` (Everything's bounds) |
 | `dm:` `dc:` `da:` <sub>modified · created · accessed</sub> | `dm:today` · `dm:lastweek` · `dc:2026-01` · `dm:2026-01-01..2026-06-30` · `da:>=2025` |
 | `file:` `folder:` | `folder: node_modules` |
 | `path:` | `path:\projects\ ext:rs` |
@@ -213,11 +214,12 @@ Space means **AND**. Everything below can be combined, grouped and negated.
 | `parent:` `child:` `sibling:` `ancestor:` `descendant:` | `child:"C:\Users\you\Desktop"` · `descendant:D:\photos ext:raw` |
 | `empty:` `exists:` | `folder: empty:` |
 | `distinct:` `unique:` | `distinct:name` · `unique:size` |
+| `count:` | `ext:mp4 count:20` (only the first 20) |
 | `md5:` `sha1:` `sha256:` `crc32:` | `sha256:9f86d081…` |
 | `dupe:` | `dupe: ext:mp4` (files with an identical twin) |
 | `camera-model:` `artist:` `iso-speed:` `width:` `height:` | `width:>=3840` · `camera-model:x100` |
 
-Date words: `today` `yesterday` `thisweek` `lastweek` `thismonth` `lastmonth` `thisyear` `lastyear`, or `YYYY[-MM[-DD]]` with `>` `>=` `<` `<=` `=` and `A..B` ranges.
+Date words: `today` `yesterday` `thisweek` `lastweek` `thismonth` `lastmonth` `thisyear` `lastyear`, rolling spans up to now (`past3days` `last2weeks` `pastmonth`, in minutes, hours, days, weeks, months or years), or `YYYY[-MM[-DD]]` with `>` `>=` `<` `<=` `=` and `A..B` ranges.
 Typing a bare path such as `C:\Users\you\Downloads` lists what's under it.
 Flip the **Content** toggle to search inside files, or **Tags** to match embedded metadata.
 

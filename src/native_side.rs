@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr::{null, null_mut};
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Screenshots, FOLDERID_Videos, KF_FLAG_DEFAULT};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -31,10 +30,11 @@ const WIDTHS: (i32, i32) = (150, 480);
 enum Kind {
     Place,
     Pin,        // a folder pinned to Explorer's Quick access
-    Head(u8),   // Recent files (0) / folders (1), Bookmarks (2), This PC (3), Network (4), Linux (5): its chevron
+    Head(u8),   // Recent files (0) / folders (1), Bookmarks (2), This PC (3), Network (4), Linux (5), History (6): its chevron
                 // folds the rows below (Bookmarks' whole row); the rest opens the place
     Child,      // a recent file or folder, a place's drive or server, under its header
     Mark,       // a bookmarked file or folder, under Bookmarks; dropped there (never into it)
+    Hist(usize), // one of the last operations, under History: its place in the history (for Undo)
     Drive,      // at the bottom, with how full it is
     Sep,
 }
@@ -60,11 +60,13 @@ pub struct Prefs {
     open_marks: bool,
     bookmarks: Vec<String>,
     open_places: [bool; 3], // This PC, Network, Linux unfolded
+    history: bool,
+    open_history: bool,
     width: i32,             // CSS px, as dragged
 }
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { recent_files: true, recent_dirs: true, open_files: false, open_dirs: false, recent_n: 5, folders: true, places: true, terminals: true, drives: true, bars: true, compact: false, hidden: Vec::new(), pins: Vec::new(), marks: false, open_marks: true, bookmarks: Vec::new(), open_places: [false; 3], width: WIDTH }
+        Prefs { recent_files: true, recent_dirs: true, open_files: false, open_dirs: false, recent_n: 5, folders: true, places: true, terminals: true, drives: true, bars: true, compact: false, hidden: Vec::new(), pins: Vec::new(), marks: false, open_marks: true, bookmarks: Vec::new(), open_places: [false; 3], history: true, open_history: true, width: WIDTH }
     }
 }
 impl Prefs {
@@ -78,6 +80,7 @@ impl Prefs {
             4 => &mut self.terminals,
             5 => &mut self.drives,
             6 => &mut self.bars,
+            8 => &mut self.history,
             _ => &mut self.marks,
         }
     }
@@ -87,6 +90,7 @@ impl Prefs {
             0 => &mut self.open_files,
             1 => &mut self.open_dirs,
             2 => &mut self.open_marks,
+            6 => &mut self.open_history,
             k => &mut self.open_places[(k as usize - 3).min(2)],
         }
     }
@@ -171,7 +175,7 @@ pub fn kind_dir(kind: u8) -> Option<String> {
 
 fn known(id: &windows::core::GUID, label: &str) -> Option<Item> {
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
         Some(Item { space: None, kind: Kind::Place, label: label.into(), target: path?, mosaic: true, icon: String::new() })
@@ -189,8 +193,14 @@ unsafe fn item_name(it: &windows::Win32::UI::Shell::IShellItem, how: windows::Wi
 /// Explorer's Quick access entries that are folders pinned there (not its frequent ones), with their paths, in its
 /// order. COM must be up on this thread.
 unsafe fn qa_pinned() -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
+    qa_items(true)
+}
+
+/// Everything in Quick access that has a path (pinned, frequent and recent, or `pinned_only`), in its order.
+unsafe fn qa_items(pinned_only: bool) -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
     use windows::core::{w, Interface};
-    use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
     let mut out = Vec::new();
     let mut pinned = PROPERTYKEY::default();
@@ -199,13 +209,22 @@ unsafe fn qa_pinned() -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
     loop {
         let mut one = [None];
         let Some(it) = items.Next(&mut one, None).ok().and(one[0].take()) else { break };
-        let pin = it.cast::<IShellItem2>().and_then(|i2| i2.GetBool(&pinned)).is_ok_and(|b| b.as_bool());
+        let pin = !pinned_only || it.cast::<IShellItem2>().and_then(|i2| i2.GetBool(&pinned)).is_ok_and(|b| b.as_bool());
         // real folders only (not a library or the Recycle Bin)
         if let (true, Some(path)) = (pin, item_name(&it, SIGDN_FILESYSPATH)) {
             out.push((it, path));
         }
     }
     out
+}
+
+/// The paths in Quick access, for Home: asked of the shell directly (a PowerShell run for it took about a second).
+pub(crate) fn quick_access_paths() -> Vec<String> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        qa_items(false).into_iter().map(|(_, path)| path).collect()
+    }
 }
 
 /// The folders pinned to Explorer's Quick access (its name, path): the sidebar's pins.
@@ -293,6 +312,11 @@ fn drives() -> Vec<Item> {
         .collect()
 }
 
+/// The drives This PC lists, as (name, root): the address's This PC › menu.
+pub(super) fn drive_roots() -> Vec<(String, String)> {
+    drives().into_iter().map(|d| (d.label, d.target)).collect()
+}
+
 /// A drive's free and total bytes.
 fn space(root: &str) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
@@ -368,6 +392,20 @@ fn build(p: &Prefs, drv: &[Item], kids: &HashMap<String, Vec<(String, String)>>)
             if v.len() == n {
                 // a row that does nothing, so an open header doesn't look broken
                 v.push(Item { space: None, kind: Kind::Child, label: t("side.none_yet").into(), target: String::new(), mosaic: false, icon: String::new() });
+            }
+        }
+    }
+    // what was done last: each shown where it is now (a deleted one: the History window), the header opens it
+    if p.history {
+        v.push(Item { space: None, kind: Kind::Head(6), label: t("menu.history").into(), target: "history:".into(), mosaic: true, icon: recent_dir() });
+        if p.open_history {
+            let n = v.len();
+            v.extend(super::hist::latest(p.recent_n).into_iter().map(|(label, path, at)| {
+                let target = if path.is_empty() { "history:".into() } else { format!("hist:{path}") };
+                Item { space: None, kind: Kind::Hist(at), label, target, mosaic: true, icon: if path.is_empty() { recent_dir() } else { path } }
+            }));
+            if v.len() == n {
+                v.push(Item { space: None, kind: Kind::Child, label: t("status.nothing_undo").into(), target: String::new(), mosaic: false, icon: String::new() });
             }
         }
     }
@@ -544,6 +582,11 @@ pub fn bookmark(files: &[String]) {
         s.rebuild();
     });
     save();
+}
+
+/// The History rows again: something was done or undone.
+pub fn history_changed() {
+    with(|s| s.rebuild());
 }
 
 /// The recent rows again, if the lists changed (something was opened).
@@ -927,7 +970,7 @@ impl Side {
             let slh = self.small_lh();
             // a drive's name over its bar over its free space, the three centred together
             let ty = r.top + (r.bottom - r.top - lh - if drive { px(9) + slh } else { 0 }) / 2;
-            let ix = r.left + px(if matches!(it.kind, Kind::Child | Kind::Mark) { 36 } else if drive { 14 } else { 24 });
+            let ix = r.left + px(if matches!(it.kind, Kind::Child | Kind::Mark | Kind::Hist(_)) { 36 } else if drive { 14 } else { 24 });
             let isz = self.icon_px(it);
             if let Kind::Head(k) = it.kind {
                 // its chevron, in the gutter: › folded, ⌄ open
@@ -935,6 +978,7 @@ impl Side {
                     0 => self.prefs.open_files,
                     1 => self.prefs.open_dirs,
                     2 => self.prefs.open_marks,
+                    6 => self.prefs.open_history,
                     k => self.prefs.open_places[(k as usize - 3).min(2)],
                 };
                 let (cx, cy, h) = ((r.left + px(12)) as f32, (r.top + r.bottom) as f32 / 2.0, 3.5 * s as f32);
@@ -1142,6 +1186,7 @@ enum A {
     Props,
     Show(u8),
     Count(usize),
+    Undo(usize),
     Compact,
     Clear,
     Unhide,
@@ -1170,7 +1215,13 @@ unsafe fn menu(h: HWND, (mut x, mut y): (i32, i32)) {
         MItem { label: label.into(), on, tag: acts.len() - 1, ..Default::default() }
     };
     let mut v = Vec::new();
-    if let Some(it) = &it {
+    if let Some(Item { kind: Kind::Hist(at), .. }) = &it {
+        v.push(MItem { bold: true, ..e(t("menu.open"), false, A::Open) });
+        v.push(e(t("menu.undo"), false, A::Undo(*at)));
+        v.push(MItem::default());
+        v.push(e(t("side.hide"), false, A::Show(8)));
+        v.push(MItem::default());
+    } else if let Some(it) = &it {
         let real = it.target.contains('\\'); // a drive, a folder, a file, a share
         let list = super::list_of(&it.target);
         let dir = list.is_some() || (it.mosaic && std::path::Path::new(&it.target).is_dir());
@@ -1200,6 +1251,7 @@ unsafe fn menu(h: HWND, (mut x, mut y): (i32, i32)) {
             Kind::Pin => {}
             Kind::Mark => v.push(e(t("side.unmark"), false, A::Unmark)),
             Kind::Head(2) => v.push(e(t("side.hide"), false, A::Show(7))),
+            Kind::Head(6) => v.push(e(t("side.hide"), false, A::Show(8))),
             Kind::Child if !real || it.target.starts_with(r"\\") || it.target.len() <= 3 => {} // a place's drive or server
             Kind::Child => v.push(e(t("side.remove_recent"), false, A::Forget)),
             _ => v.push(e(t("side.hide"), false, A::Hide)),
@@ -1216,7 +1268,7 @@ unsafe fn menu(h: HWND, (mut x, mut y): (i32, i32)) {
         v.push(e(t("side.pin_current"), false, A::Pin(d)));
     }
     let mut q = p.clone();
-    let shows = [("side.bookmarks", 7), ("side.recent_files", 0), ("side.recent_folders", 1), ("side.folders", 2), ("side.places", 3), ("side.terminals", 4), ("side.drives", 5), ("side.usage", 6)];
+    let shows = [("side.bookmarks", 7), ("side.recent_files", 0), ("side.recent_folders", 1), ("side.folders", 2), ("side.places", 3), ("side.terminals", 4), ("side.drives", 5), ("side.usage", 6), ("menu.history", 8)];
     let sub = shows.iter().map(|&(k, n)| e(t(k), *q.flag(n), A::Show(n))).collect();
     v.push(MItem { label: t("side.show").into(), sub, ..Default::default() });
     let sub = [5, 10, 20].iter().map(|&n| e(&n.to_string(), p.recent_n == n, A::Count(n))).collect();
@@ -1243,6 +1295,7 @@ unsafe fn menu(h: HWND, (mut x, mut y): (i32, i32)) {
             super::clip_text(main, &target);
         }
         A::Reveal => shell::reveal(&target),
+        A::Undo(at) => _ = super::hist::undo_at(Some(at)),
         A::Eject => shell::item_verb(&target, "eject"),
         A::Props => shell::properties(target),
         A::Pin(d) => quick_access(vec![d], true),

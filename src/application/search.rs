@@ -122,6 +122,10 @@ enum TextKind {
     /// Substring; pre-cased to match the haystack casing. Searched with a prebuilt SIMD finder, not `str::contains`
     /// (which sets its searcher up again for every one of millions of names).
     Plain(memchr::memmem::Finder<'static>),
+    /// A name ending in this (`*.jpg`), pre-cased like `Plain`: a regex for it walks every name from the start.
+    Suffix(String),
+    /// A name starting with this (`win*`), pre-cased like `Plain`.
+    Prefix(String),
     /// Compiled wildcard / whole-word / regex pattern. `on_lower` matches the
     /// pre-folded lowercase haystack (wildcard/whole-word built from lowercased
     /// literals, so case folding is identical to `Plain`); otherwise it matches
@@ -382,6 +386,8 @@ impl Matcher {
                 };
                 match kind {
                     TextKind::Plain(finder) => finder.find(if self.match_case { orig } else { lower }.as_bytes()).is_some(),
+                    TextKind::Suffix(s) => if self.match_case { orig } else { lower }.ends_with(s.as_str()),
+                    TextKind::Prefix(s) => if self.match_case { orig } else { lower }.starts_with(s.as_str()),
                     TextKind::Re { re, on_lower } => {
                         re.is_match(if *on_lower { lower } else { orig })
                     }
@@ -411,6 +417,20 @@ pub fn extract_distinct(query: &str) -> (String, Option<String>) {
         }
     }
     (rest.join(" "), field)
+}
+
+/// Pull a `count:N` (Everything's cap on how many results a query shows) out of `query`. Like `distinct:`, it
+/// isn't a per-entry test; the caller applies it to the ranked result. The last one wins; a bad number is dropped.
+pub fn extract_count(query: &str) -> (String, Option<usize>) {
+    let mut count = None;
+    let mut rest = Vec::new();
+    for word in query.split_whitespace() {
+        match strip_prefix_ci(word, "count:") {
+            Some(v) => count = v.parse().ok().or(count),
+            None => rest.push(word),
+        }
+    }
+    (rest.join(" "), count)
 }
 
 /// Split a query into words, quoted phrases, and the `|`/`!`/`(`/`)` operators.
@@ -646,6 +666,20 @@ fn parse_word(
     {
         return Ok(Some(Pred::Folder));
     }
+    // Everything's type macros (`audio:`, `pic:`, `zip:` …) and the type filters' own names: the filters' extensions
+    let cat = match word.to_ascii_lowercase().as_str() {
+        "audio:" | "music:" => "audio",
+        "video:" | "videos:" => "video",
+        "pic:" | "image:" | "images:" => "images",
+        "doc:" | "docs:" | "document:" | "documents:" => "documents",
+        "zip:" | "archive:" | "archives:" => "archives",
+        "exe:" | "executable:" | "executables:" => "executables",
+        "code:" => "code",
+        _ => "",
+    };
+    if let Some((_, exts, _)) = crate::CATS.iter().find(|c| c.0 == cat) {
+        return Ok(Some(Pred::Ext(exts.split(' ').map(String::from).collect())));
+    }
     if let Some(v) = strip_prefix_ci(word, "ext:") {
         // Fold with Unicode `to_lowercase` to match the index's `name_lower`
         // (the haystack is folded the same way); `to_ascii_lowercase` would miss
@@ -776,8 +810,26 @@ fn text_pred(text: &str, target: TextTarget, opts: &SearchOptions) -> Option<Pre
         if opts.diacritics {
             src = strip_diacritics(&src);
         }
+        // stars only at the ends of a name glob (`*.jpg`, `win*`, `*win*`): a string test, no regex
+        let core = src.trim_matches('*');
+        if has_glob && matches!(target, TextTarget::Name) && !core.is_empty() && !core.contains(['*', '?']) {
+            let kind = match (src.starts_with('*'), src.ends_with('*')) {
+                (true, false) => TextKind::Suffix(core.to_string()),
+                (false, true) => TextKind::Prefix(core.to_string()),
+                _ => plain(core.to_string()),
+            };
+            return Some(Pred::Text { target, kind });
+        }
         let pattern = if has_glob {
-            glob_pattern(&src, glob_anchored(&src, target))
+            let p = glob_pattern(&src, glob_anchored(&src, target));
+            // a name has no `\`, so a `*` at either end anchors nothing: without it the regex can search for its
+            // literal part instead of trying every start (`*.j?g` ~45 ms over 2.7M names)
+            if matches!(target, TextTarget::Name) {
+                let p = p.strip_prefix(r"^[^\\]*").unwrap_or(&p);
+                p.strip_suffix(r"[^\\]*$").unwrap_or(p).to_string()
+            } else {
+                p
+            }
         } else {
             word_pattern(&src)
         };
@@ -920,6 +972,21 @@ fn word_pattern(token: &str) -> String {
 /// Parse a `size:` value such as `>100mb`, `<=1gb`, `>=512`, `4kb`, or an
 /// inclusive `A..B` range (one side may be empty: `..1mb`, `1mb..`).
 fn parse_size_filter(value: &str) -> Option<SizeFilter> {
+    // Everything's size words, with its bounds
+    const K: u64 = 1024;
+    let (min, max) = match value.to_ascii_lowercase().as_str() {
+        "empty" => (0, Some(0)),
+        "tiny" => (1, Some(10 * K)),
+        "small" => (10 * K + 1, Some(100 * K)),
+        "medium" => (100 * K + 1, Some(K * K)),
+        "large" => (K * K + 1, Some(16 * K * K)),
+        "huge" => (16 * K * K + 1, Some(128 * K * K)),
+        "gigantic" => (128 * K * K + 1, None),
+        _ => (0, None),
+    };
+    if min > 0 || max.is_some() {
+        return Some(SizeFilter { min: Some(min), max });
+    }
     // Inclusive range, mirroring the date filter: each side optional, reversed
     // endpoints tolerated. A non-empty but unparseable side returns None (→ a
     // never-match filter upstream).
@@ -1132,6 +1199,23 @@ fn parse_date_span(s: &str) -> Option<(i64, i64)> {
             };
         }
         _ => {}
+    }
+    // Everything's rolling spans, up to now: `past3days`, `last2weeks`, `pastmonth` (the number is optional after
+    // `past`; `lastweek` alone stays the calendar week above)
+    if let Some(rest) = s.strip_prefix("past").or_else(|| s.strip_prefix("last")) {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let n: u32 = if digits == 0 && s.starts_with("past") { 1 } else { rest[..digits].parse().ok()? };
+        let now = Local::now();
+        let from = match rest[digits..].trim_end_matches('s') {
+            "minute" | "min" => now - chrono::Duration::minutes(n.into()),
+            "hour" => now - chrono::Duration::hours(n.into()),
+            "day" => now.checked_sub_days(Days::new(n.into()))?,
+            "week" => now.checked_sub_days(Days::new(u64::from(n) * 7))?,
+            "month" => now.checked_sub_months(Months::new(n))?,
+            "year" => now.checked_sub_months(Months::new(n.checked_mul(12)?))?,
+            _ => return None,
+        };
+        return Some((from.timestamp_millis(), now.timestamp_millis() + 1));
     }
 
     let parts: Vec<&str> = s.split(['-', '/']).collect();
@@ -1567,6 +1651,67 @@ mod tests {
         // `ext:` must Unicode-lowercase to match the index's `name_lower`.
         assert!(hits(&matcher("ext:CAFÉ"), "x.CAFÉ", false, None));
         assert!(hits(&matcher("ext:café"), "x.CAFÉ", false, None));
+    }
+
+    #[test]
+    fn type_macros_match_their_filters_extensions() {
+        assert!(hits(&matcher("audio:"), "song.FLAC", false, None));
+        assert!(!hits(&matcher("audio:"), "song.txt", false, None));
+        assert!(hits(&matcher("pic:"), "a.png", false, None));
+        assert!(hits(&matcher("zip: backup"), "backup.7z", false, None));
+        assert!(!hits(&matcher("zip: backup"), "notes.7z", false, None));
+        assert!(!hits(&matcher("!exe:"), "setup.exe", false, None));
+        assert!(hits(&matcher("!exe:"), "readme.md", false, None));
+        assert!(hits(&matcher("audio:x"), "audio:x", false, None)); // with a value, not the macro
+    }
+
+    #[test]
+    fn leading_star_name_glob_is_a_suffix_match() {
+        let m = matcher("*.jpg");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Suffix(_), .. }))));
+        assert!(hits(&m, "a.jpg", false, None) && hits(&m, "A.JPG", false, None) && hits(&m, ".jpg", false, None));
+        assert!(!hits(&m, "a.jpg.txt", false, None) && !hits(&m, "a.jpeg", false, None));
+        assert!(hits(&matcher("*"), "anything", false, None)); // a lone star is still the regex
+        assert!(hits(&matcher("*.j?g"), "a.jpg", false, None));
+        let m = matcher("Win*");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Prefix(_), .. }))));
+        assert!(hits(&m, "windows", false, None) && hits(&m, "WIN", false, None) && !hits(&m, "darwin", false, None));
+        let m = matcher("**win*");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Plain(_), .. }))));
+        assert!(hits(&m, "darwin.txt", false, None) && !hits(&m, "wi-n", false, None));
+        // a star at either end of a regex name glob is dropped, the anchoring it leaves still holds
+        assert!(!hits(&matcher("*.j?g"), "a.jpg.txt", false, None) && !hits(&matcher("*.j?g"), "a.jpeg", false, None));
+        assert!(hits(&matcher("re?ort*"), "report.pdf", false, None) && !hits(&matcher("re?ort*"), "my report.pdf", false, None));
+        assert!(hits(&matcher("*r?port*"), "my report.pdf", false, None) && !hits(&matcher("*r?port*"), "rport", false, None));
+        assert!(hits(&matcher("a*b"), "a-b", false, None) && !hits(&matcher("a*b"), "a-b-c", false, None));
+    }
+
+    #[test]
+    fn size_words_use_everythings_bounds() {
+        let at = |q: &str, n: u64| hits(&matcher(q), "f.bin", false, Some(n));
+        assert!(at("size:empty", 0) && !at("size:empty", 1));
+        assert!(at("size:tiny", 10 * 1024) && !at("size:tiny", 0) && !at("size:tiny", 10 * 1024 + 1));
+        assert!(at("size:Medium", 1 << 20) && !at("size:medium", 100 * 1024));
+        assert!(at("size:huge", 100 << 20) && !at("size:huge", 200 << 20));
+        assert!(at("size:gigantic", 1 << 40) && !at("size:gigantic", 128 << 20));
+        assert!(!at("size:enormous", 5)); // not a word: a bad size, matches nothing
+    }
+
+    #[test]
+    fn rolling_dates_reach_back_from_now() {
+        let now = Local::now().timestamp_millis();
+        let ago = |h: i64| Some(now - h * 3_600_000);
+        assert!(eval_modified(&matcher("dm:past3days"), ago(70)));
+        assert!(!eval_modified(&matcher("dm:past3days"), ago(74)));
+        assert!(eval_modified(&matcher("dm:last2weeks"), ago(24 * 13)));
+        assert!(!eval_modified(&matcher("dm:last2weeks"), ago(24 * 15)));
+        assert!(eval_modified(&matcher("dm:pasthour"), ago(0)));
+        assert!(!eval_modified(&matcher("dm:pasthour"), ago(2)));
+        assert!(eval_modified(&matcher("dm:past2years"), ago(24 * 700)));
+        assert!(!eval_modified(&matcher("dm:<past3days"), ago(1)));
+        assert!(eval_modified(&matcher("dm:<past3days"), ago(100)));
+        assert!(!eval_modified(&matcher("dm:pastfortnight"), ago(1))); // unknown unit: matches nothing, as other bad dates
+        assert!(!eval_modified(&matcher("dm:last"), ago(1)));
     }
 
     #[test]

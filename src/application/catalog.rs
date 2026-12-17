@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::application::index::{name_cmp, Hit, NameKey, SearchIndex, SearchResult};
-use crate::application::search::{extract_distinct, Matcher, SearchOptions, SortKey};
+use crate::application::search::{extract_count, extract_distinct, Matcher, SearchOptions, SortKey};
 use crate::application::visibility::Visibility;
 
 /// All indexed volumes.
@@ -97,19 +97,34 @@ impl Catalog {
         }).collect())
     }
 
-    /// Search every volume and return one merged, ranked, truncated result set.
+    /// Search every volume and return one merged, ranked, truncated result set. A `count:N` in the query keeps only
+    /// the first N: pages past it come back empty, and the total says N.
     pub fn search(&self, opts: &SearchOptions) -> SearchResult {
         self.search_as(opts, None)
     }
 
-    /// [`Self::search`] as `viewer` may see it (`None`: everything).
     pub fn search_as(&self, opts: &SearchOptions, viewer: Option<&dyn Visibility>) -> SearchResult {
+        if !opts.query.to_ascii_lowercase().contains("count:") {
+            return self.search_ranked(opts, viewer);
+        }
+        let (query, count) = extract_count(&opts.query);
+        let limit = count.map_or(opts.limit, |n| opts.limit.min(n.saturating_sub(opts.offset)));
+        let mut result = self.search_ranked(&SearchOptions { query, limit, ..opts.clone() }, viewer);
+        if let Some(n) = count {
+            result.total = result.total.min(n);
+        }
+        result
+    }
+
+    fn search_ranked(&self, opts: &SearchOptions, viewer: Option<&dyn Visibility>) -> SearchResult {
         let start = Instant::now();
         // `distinct:`/`unique:` aggregates over the whole ranked result, not a per-entry test, so
         // it's pulled out of the query before compiling and applied after ranking below.
         let (query, distinct) = extract_distinct(&opts.query);
         let opts_owned;
-        let opts = if distinct.is_some() {
+        // an unknown field (`distinct:bogus`) is dropped too: searching for it as text would match nothing
+        let lower = opts.query.to_ascii_lowercase();
+        let opts = if lower.contains("distinct:") || lower.contains("unique:") {
             opts_owned = SearchOptions { query, ..opts.clone() };
             &opts_owned
         } else {
@@ -567,6 +582,13 @@ mod tests {
     }
 
     #[test]
+    fn count_limits_a_search_made_as_a_viewer_too() {
+        let c = catalog("C");
+        let r = c.search_as(&SearchOptions { query: "count:1".into(), limit: 100, ..SearchOptions::default() }, Some(&ALL));
+        assert_eq!(r.hits.len(), 1);
+    }
+
+    #[test]
     fn distinct_and_several_drives_are_filtered_too() {
         assert_eq!(ask(&catalog("C"), &BOB, "distinct:ext").total, 2);
         let d = Deny(3, &[r"C:\users\bob", r"D:\users\bob"]);
@@ -623,6 +645,14 @@ mod tests {
         let (rest, field) = extract_distinct("report distinct:bogus");
         assert_eq!(rest, "report");
         assert!(field.is_none());
+    }
+
+    #[test]
+    fn extract_count_pulls_the_number_and_drops_a_bad_one() {
+        assert_eq!(extract_count("ext:pdf count:10 report"), ("ext:pdf report".into(), Some(10)));
+        assert_eq!(extract_count("COUNT:5 x count:7"), ("x".into(), Some(7)));
+        assert_eq!(extract_count("x count:lots"), ("x".into(), None));
+        assert_eq!(extract_count("discount:x"), ("discount:x".into(), None));
     }
 
     #[test]

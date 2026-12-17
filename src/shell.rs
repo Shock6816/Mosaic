@@ -21,9 +21,7 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOW};
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
-}
+use crate::wz as wide;
 
 thread_local!(static HELPER: std::cell::RefCell<Option<std::process::Child>> = const { std::cell::RefCell::new(None) });
 
@@ -105,7 +103,7 @@ fn thumbnail_here(path: &str, size: i32, icon_only: bool) -> Option<Vec<u8>> {
         let flags = SIIGBF(if icon_only { 0x1 | 0x4 } else { 0x1 }); // BIGGERSIZEOK [| ICONONLY]
         let hbm = f.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let png = bitmap_png(hbm);
-        let _ = DeleteObject(hbm);
+        let _ = DeleteObject(hbm.into());
         png
     }
 }
@@ -173,7 +171,7 @@ unsafe fn bitmap_png(hbm: HBITMAP) -> Option<Vec<u8>> {
 /// A bitmap's pixels as premultiplied BGRA (opaque when it has no alpha at all), with its width and height.
 unsafe fn bitmap_bgra(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
     let mut bm: BITMAP = zeroed();
-    if GetObjectW(hbm, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
+    if GetObjectW(hbm.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
         return None;
     }
     let (w, h) = (bm.bmWidth as usize, bm.bmHeight as usize);
@@ -327,8 +325,27 @@ pub fn link_target(lnk: &str) -> Option<String> {
 pub fn url_target(url: &str) -> Option<String> {
     let text = std::fs::read_to_string(url).ok()?;
     let v = text.lines().find_map(|l| l.trim().strip_prefix("URL="))?;
-    let p = v.strip_prefix("file:///")?.replace('/', "\\");
-    Some(p.replace("%20", " "))
+    Some(percent_decode(v.strip_prefix("file:///")?).replace('/', "\\"))
+}
+
+/// `%XX` escapes to their bytes, read as UTF-8 (`%C3%A9` is `é`); a malformed escape stays as written.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A shell location with no path (This PC, Network, …) by its `shell:::{CLSID}` name.
@@ -878,7 +895,7 @@ pub fn drag_out(paths: &[&str], host: isize, image: Option<(Vec<u8>, i32, i32)>)
                     let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: ht }, ptOffset: POINT { x: w / 2, y: ht * 3 / 4 }, hbmpDragImage: bm, crColorKey: COLORREF(0xFFFF_FFFF) };
                     set = h.InitializeFromBitmap(&di, &data).is_ok(); // the helper owns the bitmap now
                     if !set {
-                        let _ = DeleteObject(bm);
+                        let _ = DeleteObject(bm.into());
                     }
                 }
             }
@@ -960,6 +977,12 @@ pub fn properties(path: String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_escapes_decode_as_utf8() {
+        assert_eq!(super::percent_decode("C:/a%20b/caf%C3%A9%23/100%"), "C:/a b/café#/100%");
+        assert_eq!(super::percent_decode("x%zz"), "x%zz");
+    }
+
     #[test]
     fn menu_labels_lose_their_access_keys() {
         assert_eq!(super::menu_label("Open &with\tCtrl+O"), ("Open with".into(), "Ctrl+O".into()));

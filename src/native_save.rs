@@ -210,7 +210,7 @@ unsafe fn unhide(h: HWND) {
 
 /// `h` to the front. A background process may not take the foreground on its own: it borrows the right from the
 /// window that has it, by sharing its input for a moment (measured: plain SetForegroundWindow fails half the time).
-unsafe fn front(h: HWND) {
+pub(super) unsafe fn front(h: HWND) {
     if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
         return;
     }
@@ -598,7 +598,7 @@ fn verb(k: Kind) -> &'static str {
 
 /// "Save as — Firefox", "Open — Firefox", "Select folder — Firefox".
 pub(super) fn title() -> Option<String> {
-    pick(|p| format!("{} — {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
+    pick(|p| format!("{} - {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
 }
 
 /// The name box, beside the window's other controls. Firefox clicked (which would only bring its invisible
@@ -970,7 +970,7 @@ unsafe fn commit_save(main: HWND, dlg: HWND, e: HWND, typed: &str, dir: Option<S
                 return;
             }
             // the old one to the Recycle Bin first: the dialog then has nothing to ask
-            if crate::infrastructure::fileops::delete_many(&[path.clone()], true).is_err() {
+            if crate::infrastructure::fileops::delete_many(std::slice::from_ref(&path), true).is_err() {
                 return say(main, t("save.cant_replace"));
             }
         }
@@ -1175,7 +1175,7 @@ pub(super) fn set_explorer(v: bool) {
     let exe = exe.display().to_string();
     for k in FOLDER_KEYS {
         if v {
-            set(&format!("{k}\\{VERB}"), None, &t("explorer.verb"));
+            set(&format!("{k}\\{VERB}"), None, t("explorer.verb"));
             set(&format!("{k}\\{VERB}"), Some("Icon"), &exe);
             set(&format!("{k}\\{VERB}\\command"), None, &format!("\"{exe}\" --open \"%1\""));
             set(k, None, VERB);

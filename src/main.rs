@@ -29,6 +29,11 @@ use serde::Deserialize;
 
 use application::search::SortKey;
 
+/// `s` as a null-terminated UTF-16 string, for Windows calls.
+pub fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
 /// A file replaced whole or not at all: written beside it, then swapped in (a crash mid-write can't leave it half-empty).
 pub fn write_safe(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let p = p.as_ref();
@@ -197,7 +202,6 @@ fn options(a: &SearchArgs, offset: usize, limit: usize) -> SearchOptions {
         diacritics: a.diacritics,
         show_hidden: a.hidden,
         show_system: a.system,
-        ..SearchOptions::default()
     }
 }
 
@@ -281,7 +285,7 @@ pub fn metadata_progress() -> Option<(usize, usize, Option<Duration>)> {
 static HOME: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 fn home_query() -> String {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    // Asking the shell costs a PowerShell start (about a second), so the last answer lives on disk and in memory
+    // Asking the shell takes ~50 ms (more with pinned network folders), so the last answer lives on disk and in memory
     // and is returned at once; once over a minute old, a background thread refreshes it for the next visit.
     // ponytail: a Quick access change shows one visit late.
     let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Mosaic").join("home.txt");
@@ -300,11 +304,8 @@ fn home_query() -> String {
 }
 
 fn home_refresh() -> String {
-    use std::os::windows::process::CommandExt;
-    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | % { $_.Path }";
-    let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // drive roots (`G:\`) are not index entries, so they can't be listed
-    let mut parts: Vec<String> = out.lines().map(str::trim).filter(|p| p.len() > 3 && p.as_bytes()[1] == b':').map(|p| format!("parent:\"{p}\\x\"")).collect();
+    let mut parts: Vec<String> = native::quick_access_paths().iter().map(|p| p.trim()).filter(|p| p.len() > 3 && p.as_bytes()[1] == b':').map(|p| format!("parent:\"{p}\\x\"")).collect();
     if parts.is_empty() {
         parts.push(format!("child:\"{}\"", std::env::var("USERPROFILE").unwrap_or_default()));
     } else {
@@ -619,7 +620,28 @@ mod cli {
     }
 }
 
+/// `panic = "abort"` ends the process with no trace: note each panic first, in `crash.log` beside the app's other
+/// data (the service's under `%ProgramData%`, as it runs as SYSTEM). Appended; started over past 256 KB.
+fn log_panics() {
+    let service = std::env::args().any(|a| a == "--service");
+    let base = std::env::var_os(if service { "ProgramData" } else { "LOCALAPPDATA" }).unwrap_or_default();
+    let path = PathBuf::from(base).join("Mosaic").join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path) {
+            let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            let _ = writeln!(f, "{} v{} [{}] thread {thread}: {info}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"), args.join(" "));
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    log_panics();
     // out-of-process content extraction: a misbehaving IFilter DLL takes down this throwaway
     // child, not the indexer — same crash-isolation reasoning as IPreviewHandler in native_preview.rs
     if let Some(k) = std::env::args().position(|a| a == "--extract") {
@@ -691,15 +713,9 @@ fn main() {
         return;
     }
     // started under another name (a dev build): run as mosaic.exe, a copy with its own name and icon
-    {
-        match native::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()) {
-            Ok(_) => return,
-            Err(_) => {
-                // exe copy failed (read-only folder, or the copy is running and locked): run here instead
-                native::app_id("local.mosaic.native");
-                native::run();
-                return;
-            }
-        }
+    if native::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()).is_err() {
+        // exe copy failed (read-only folder, or the copy is running and locked): run here instead
+        native::app_id("local.mosaic.native");
+        native::run();
     }
 }
