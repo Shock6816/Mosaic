@@ -94,6 +94,17 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + Image, '', SW_HIDE, ewWaitUntilTerminated, R);
 end;
 
+// `sc stop` only asks: the service then saves its indexes, and killing it before it is done loses that. Waited for
+// up to 30 s; past that it is taken to be stuck, and the kill that follows ends it.
+procedure WaitForService;
+var R, I: Integer;
+begin
+  for I := 1 to 60 do begin
+    if not Exec(ExpandConstant('{cmd}'), '/C tasklist /NH /FI "IMAGENAME eq mosaic-index.exe" | find /I "mosaic-index.exe"', '', SW_HIDE, ewWaitUntilTerminated, R) or (R <> 0) then Exit;
+    Sleep(500);
+  end;
+end;
+
 // stop the running app, helpers and service so their exes can be replaced
 procedure StopMosaic;
 var R: Integer;
@@ -103,6 +114,7 @@ begin
   Kill('mosaic-thumbs.exe');
   Kill('mosaic-dialogs.exe');
   Kill('mosaic-content.exe');
+  WaitForService;
   Kill('mosaic-index.exe');
   Sleep(1000);
 end;

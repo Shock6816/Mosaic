@@ -74,27 +74,22 @@ impl Catalog {
         self.volumes.iter().find(|v| v.drive() == drive)
     }
 
-    /// Where every live, non-directory file is (volume, position) and each volume's rebuild epoch. The content scan
-    /// reads the files from these in chunks (`files_at`): `all_files()` holds a ~120-byte path per file all at once,
-    /// hundreds of MB over millions of files, for as long as the scan runs.
-    pub fn file_positions(&self) -> (Vec<(u16, u32)>, Vec<u64>) {
-        let mut refs = Vec::new();
-        for (n, v) in self.volumes.iter().enumerate() {
-            refs.extend(v.live_name_order().into_iter().filter(|&i| !v.hit(i).is_dir).map(|i| (n as u16, i)));
-        }
-        (refs, self.volumes.iter().map(|v| v.epoch()).collect())
+    /// Every live file (not folder), as (drive, MFT record). The content scan takes this once and reads the files from
+    /// it in chunks (`files_at`): `all_files()` holds a ~120-byte path per file all at once, hundreds of MB over millions
+    /// of files, for as long as the scan runs. By record, not position: a re-sort of the name index moves every position,
+    /// and the scan would have to start over.
+    pub fn file_records(&self) -> Vec<(char, u32)> {
+        self.volumes.iter().flat_map(|v| v.file_records().into_iter().map(|r| (v.drive(), r))).collect()
     }
 
-    /// The (path, mtime unix-seconds, size) of `refs`; `None` once an index was rebuilt since `file_positions`
-    /// (its positions then point at other entries).
-    pub fn files_at(&self, refs: &[(u16, u32)], epochs: &[u64]) -> Option<Vec<(String, i64, i64)>> {
-        if self.volumes.iter().map(|v| v.epoch()).ne(epochs.iter().copied()) {
-            return None;
+    /// The (path, mtime unix-seconds, size) of each name `refs` has now; a file deleted since has none.
+    pub fn files_at(&self, refs: &[(char, u32)]) -> Vec<(String, i64, i64)> {
+        let mut out = Vec::with_capacity(refs.len());
+        for &(drive, record) in refs {
+            let Some(v) = self.volume(drive) else { continue };
+            out.extend(v.hits_of(record).filter(|h| !h.is_dir).map(|h| (h.path, h.modified / 1000, h.size)));
         }
-        Some(refs.iter().filter(|&&(n, i)| self.volumes[n as usize].contains(i)).map(|&(n, i)| {
-            let h = self.volumes[n as usize].hit(i);
-            (h.path, h.modified / 1000, h.size)
-        }).collect())
+        out
     }
 
     /// Search every volume and return one merged, ranked, truncated result set. A `count:N` in the query keeps only
@@ -448,6 +443,26 @@ mod tests {
     }
 
     /// `users\bob\diary.txt`, `users\bob\deep\plan.txt`, `users\public.txt`, and an empty folder `users\bob\hollow`.
+    /// The content scan takes its file list once and reads it over minutes: the name index re-sorts meanwhile.
+    #[test]
+    fn the_content_scans_file_list_survives_a_re_sort() {
+        let mut v = SearchIndex::from_parts('C', Vec::new(), Vec::new());
+        v.apply_upsert(raw(20, 5, "docs", true));
+        v.apply_upsert(raw(30, 20, "zebra.txt", false));
+        v.apply_upsert(raw(31, 20, "mango.txt", false));
+        v.apply_link(raw(31, 5, "mango-link.txt", false)); // one file, two names
+        v.apply_upsert(raw(32, 20, "apple.txt", false));
+        let mut c = Catalog::default();
+        c.upsert_volume(v);
+        let refs = c.file_records();
+        let v = c.volume_mut('C').unwrap();
+        let plan = v.rebuild_plan();
+        v.rebuild(plan);
+        let mut paths: Vec<String> = c.files_at(&refs).into_iter().map(|f| f.0).collect();
+        paths.sort();
+        assert_eq!(paths, ["C:\\docs\\apple.txt", "C:\\docs\\mango.txt", "C:\\docs\\zebra.txt", "C:\\mango-link.txt"]);
+    }
+
     fn volume(drive: char) -> SearchIndex {
         let mut v = SearchIndex::from_parts(drive, Vec::new(), Vec::new());
         for r in [

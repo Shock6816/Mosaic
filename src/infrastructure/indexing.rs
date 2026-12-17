@@ -147,7 +147,9 @@ impl Indexer {
                         let count = volume.index.len();
                         // A fresh scan is saved before publishing so a cache exists immediately. A loaded one isn't
                         // rewritten: it plus the journal still gets the next start here.
-                        if let (false, Some(next_usn)) = (volume.replayed, volume.resume_usn) {
+                        // whatever changed on it while it wasn't indexed is for a full content pass to find
+                        let may_save = volume.replayed || crate::contentindex::invalidate();
+                        if let (false, true, Some(next_usn)) = (volume.replayed, may_save, volume.resume_usn) {
                             let _ = cache::save(
                                 drive,
                                 serial,
@@ -214,14 +216,8 @@ impl Indexer {
                     thread::spawn(move || {
                         // before the file list: it takes a while, and the list goes stale if the index re-sorts meanwhile
                         crate::contentindex::trim();
-                        // a re-sort of the name index (every REBUILD_AT changes) ends a pass unfinished: go again on a
-                        // fresh list, the files done so far cost a lookup each
-                        loop {
-                            let (refs, epochs) = scan_catalog.read().file_positions();
-                            if crate::contentindex::bulk_index(refs.len(), |from, n| scan_catalog.read().files_at(&refs[from..(from + n).min(refs.len())], &epochs)) {
-                                break;
-                            }
-                        }
+                        let refs = scan_catalog.read().file_records();
+                        crate::contentindex::bulk_index(refs.len(), |from, n| scan_catalog.read().files_at(&refs[from..(from + n).min(refs.len())]));
                     });
                 }
                 spawn_cache_saver(catalog, indexed);
@@ -339,6 +335,11 @@ pub fn save_caches() {
         let catalog = catalog.read();
         if let Some((index, usn)) = catalog.volume(vol.drive).and_then(|i| Some((i, i.usn?))) {
             // under the read lock: the changes taken are exactly those up to `usn` (the watcher applies under the write lock)
+            // the content index's share of those changes first: a position past them must not outlive them
+            if !crate::contentindex::checkpoint() {
+                *saved_at = u64::MAX; // tried again next time, changes or not
+                continue;
+            }
             let appended = index.take_unsaved().is_some_and(|c| matches!(cache::append(vol.drive, usn, &c), Ok(true)));
             if !appended {
                 index.saved_whole(cache::save(vol.drive, vol.serial, journal.journal_id, usn, index.parts()).is_ok());

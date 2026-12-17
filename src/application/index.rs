@@ -621,6 +621,24 @@ impl SearchIndex {
         self.recs[i].record != NONE
     }
 
+    /// The record of every live file, once each however many names it has, in name order.
+    pub fn file_records(&self) -> Vec<u32> {
+        self.live_name_order()
+            .into_iter()
+            .filter(|&i| {
+                let r = &self.recs[i as usize];
+                !r.is_dir() && self.first.get(r.record as usize) == Some(&i)
+            })
+            .map(|i| self.recs[i as usize].record)
+            .collect()
+    }
+
+    /// `record` under each name it has now.
+    pub fn hits_of(&self, record: u32) -> impl Iterator<Item = Hit> + '_ {
+        let first = self.first.get(record as usize).copied().filter(|&p| p != NONE);
+        first.into_iter().chain(self.more.get(&record).into_iter().flatten().copied()).map(|i| self.hit(i))
+    }
+
     fn retire(&mut self, i: usize) {
         self.recs[i].record = NONE;
         self.dead += 1;

@@ -225,7 +225,7 @@ fn apply_op(idx: &mut SearchIndex, op: Op, sink: Option<&ChangeSink>) {
             let path = sink.and_then(|_| idx.path_of(record_no as u32));
             idx.apply_delete(record_no);
             if let (Some(tx), Some(path)) = (sink, path) {
-                let _ = tx.send(ChangeEvent::Deleted { path });
+                tell(tx, ChangeEvent::Deleted { path });
             }
         }
         Op::Relink(record_no, links) => {
@@ -237,7 +237,7 @@ fn apply_op(idx: &mut SearchIndex, op: Op, sink: Option<&ChangeSink>) {
             }
             if want {
                 if let (Some(tx), Some(path)) = (sink, idx.path_of(record_no as u32)) {
-                    let _ = tx.send(ChangeEvent::Upserted { path, mtime, size });
+                    tell(tx, ChangeEvent::Upserted { path, mtime, size });
                 }
             }
         }
@@ -248,11 +248,18 @@ fn apply_op(idx: &mut SearchIndex, op: Op, sink: Option<&ChangeSink>) {
             idx.apply_upsert(raw);
             if want {
                 if let (Some(tx), Some(path)) = (sink, idx.path_of(record_no)) {
-                    let _ = tx.send(ChangeEvent::Upserted { path, mtime, size });
+                    tell(tx, ChangeEvent::Upserted { path, mtime, size });
                 }
             }
         }
     }
+}
+
+/// Reported to the content index's waitlist before it is sent: a saved journal position may pass it from now on.
+fn tell(tx: &ChangeSink, ev: ChangeEvent) {
+    let (ChangeEvent::Upserted { path, .. } | ChangeEvent::Deleted { path }) = &ev;
+    crate::contentindex::heard(path);
+    let _ = tx.send(ev);
 }
 
 impl Drop for UsnWatcher {

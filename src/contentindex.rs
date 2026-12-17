@@ -571,22 +571,139 @@ fn skipped(path: &str, mtime: i64, size: i64) -> bool {
     SKIP.lock().as_ref().is_some_and(|s| s.sorted.binary_search(&k).is_ok() || s.added.contains(&k))
 }
 
-/// Left by a clean stop ([`shutdown`]) of a session whose index was complete: a full pass stood behind it and every
-/// change it heard of had landed. The next start then trusts the journal replay instead of walking every file.
+/// Left once a full pass has run, and kept: see [`Waitlist`] for what covers the changes since.
 fn done_path() -> PathBuf {
     dir().with_file_name("contentdone")
 }
 
-/// Whether the last session left the index complete, consuming the marker: a crash this session leaves none behind.
+/// The changes heard but maybe not in the index yet, on disk ([`pending_path`]): the churn window's start, then one
+/// path per line. Appended to before every save of the name index's journal position ([`checkpoint`]), so whatever a
+/// kill, a crash or a power cut loses is either still in the journal past that position or in here, and the next start
+/// needs no pass over every file. A path in here that was applied already costs that start a lookup.
+#[derive(Default)]
+struct Waitlist {
+    path: PathBuf,
+    state: Mutex<WaitState>,
+}
+
+#[derive(Default)]
+struct WaitState {
+    /// Heard since the last checkpoint.
+    unsaved: std::collections::HashSet<String>,
+    /// Changes sent to the consumer, and how many it has taken in.
+    heard: u64,
+    received: u64,
+    /// The last session's list was read: only then can it be rewritten.
+    loaded: bool,
+}
+
+impl Waitlist {
+    fn at(path: PathBuf) -> Self {
+        Waitlist { path, state: Default::default() }
+    }
+
+    fn heard(&self, path: &str) {
+        let mut s = self.state.lock();
+        s.heard += 1;
+        s.unsaved.insert(path.to_string());
+    }
+
+    fn received(&self) {
+        self.state.lock().received += 1;
+    }
+
+    fn checkpoint(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut s = self.state.lock();
+        if s.unsaved.is_empty() {
+            return Ok(());
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut text = if f.metadata()?.len() == 0 { unix_now().to_string() } else { String::new() };
+        // each on a line of its own from the front: a line a power cut tore ends here
+        for p in &s.unsaved {
+            text.push('\n');
+            text.push_str(p);
+        }
+        text.push('\n');
+        f.write_all(text.as_bytes())?;
+        f.sync_data()?;
+        s.unsaved.clear();
+        Ok(())
+    }
+
+    /// The churn window's start and the paths left waiting. They stay on disk until [`Self::compact`].
+    fn load(&self) -> (Option<u64>, Vec<String>) {
+        let bytes = std::fs::read(&self.path).unwrap_or_default();
+        self.state.lock().loaded = true;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        let since = lines.next().and_then(|l| l.parse().ok());
+        (since, lines.filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    /// Rewrites the list as just `waiting`, the consumer's own list, once everything else in it has been applied and
+    /// committed. Not while a change is still on its way to the consumer: it is in this file and nowhere else.
+    fn compact<'a>(&self, since: u64, waiting: impl Iterator<Item = &'a str>) -> std::io::Result<bool> {
+        use std::io::Write;
+        let mut s = self.state.lock();
+        if !s.loaded || s.heard != s.received {
+            return Ok(false);
+        }
+        let tmp = self.path.with_extension("tmp");
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        writeln!(f, "{since}")?;
+        for p in waiting {
+            writeln!(f, "{p}")?;
+        }
+        f.into_inner().map_err(|e| e.into_error())?.sync_data()?;
+        std::fs::rename(&tmp, &self.path)?;
+        s.unsaved.clear();
+        Ok(true)
+    }
+}
+
+static WAITLIST: LazyLock<Waitlist> = LazyLock::new(|| Waitlist::at(pending_path()));
+
+/// A change on its way to the consumer. Called before it is sent, under the lock that moves the journal position past it.
+pub fn heard(path: &str) {
+    if !is_own(path) {
+        WAITLIST.heard(path);
+    }
+}
+
+/// Puts every change heard so far on disk. To be called before a journal position past them is saved; `false`: don't.
+pub fn checkpoint() -> bool {
+    WAITLIST.state.lock().unsaved.is_empty() || (prepare().is_ok() && WAITLIST.checkpoint().is_ok())
+}
+
+/// Whether `marker` is there and, going by the rest (`sound`), to be believed. It stays for the starts after this one;
+/// one that isn't believed goes.
+fn trust_marker(marker: &Path, sound: bool) -> bool {
+    if !sound {
+        let _ = std::fs::remove_file(marker);
+    }
+    sound && marker.exists()
+}
+
+/// Whether a full pass stands behind the index: [`done_path`]'s marker, which outlives a kill or a crash (see
+/// [`Waitlist`]). The next start then trusts the journal replay instead of walking every file.
 pub fn take_done() -> bool {
     if prepare().is_err() {
         return false;
     }
-    let done = done_path().exists() && dir().join("meta.json").exists();
-    let _ = std::fs::remove_file(done_path());
     // left by a build that purged Windows/ProgramData/AppData from the index: one full pass brings them back
     let purged = std::fs::remove_file(dir().with_file_name("contentscope1")).is_ok();
-    done && !purged && trimmed_path().exists()
+    trust_marker(&done_path(), !purged && dir().join("meta.json").exists() && trimmed_path().exists())
+}
+
+/// A volume is being indexed from scratch: what changed on it meanwhile is unknown until a full pass has run. `false`
+/// when the marker can't be removed: then that volume's index must not be saved, or the next start would believe it.
+pub fn invalidate() -> bool {
+    match std::fs::remove_file(done_path()) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Written once the index went through [`trim`]: until then the next bulk pass starts with it.
@@ -627,11 +744,11 @@ fn compress_dir(d: &Path) {
     }
 }
 
-/// A full pass stands behind this session's index (finished now, or vouched for by [`take_done`]).
-static COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
+/// A full pass stands behind the index, finished now or vouched for by [`take_done`].
 pub fn mark_complete() {
-    COMPLETE.store(true, std::sync::atomic::Ordering::Relaxed);
+    if checkpoint() {
+        let _ = std::fs::write(done_path(), b"");
+    }
 }
 
 fn skip_save() {
@@ -649,20 +766,20 @@ fn skip_save() {
 /// synced with files that predate this session's USN events (the whole corpus, on a fresh index).
 /// Spread across the thread pool: extraction (the slow part — file reads, zip parsing, the rare
 /// subprocess) runs concurrently per file; only the final write is serialized, by `Engine`'s own lock.
-pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(String, i64, i64)>> + Sync) -> bool {
+pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Vec<(String, i64, i64)> + Sync) {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering::Relaxed;
     BULK_TOTAL.store(total, Relaxed);
     BULK_DONE.store(0, Relaxed);
     skip_load();
     // `chunk(from, n)` builds the paths of files `from..from + n` only when their turn comes: memory stays flat
-    // however many files there are. `None` (the index was rebuilt meanwhile) ends the pass unfinished: the caller starts another on a fresh list.
+    // however many files there are.
     let scan = || {
         for (n, from) in (0..total).step_by(CHUNK).enumerate() {
             if n % 20 == 19 {
                 skip_save();
             }
-            let Some(files) = chunk(from, CHUNK) else { return false };
+            let files = chunk(from, CHUNK);
             files.par_iter().for_each(|(path, mtime, size)| {
                 if !is_own(path) && !skipped(path, *mtime, *size) && engine().ok().and_then(|e| e.get(path)) != Some((*mtime, *size)) {
                     index_file(path, *mtime, *size);
@@ -673,25 +790,21 @@ pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(Stri
                 }
             });
         }
-        true
     };
     // its own pool, not rayon's global one: this keeps every worker busy with blocking file reads for
     // minutes (hours on a fresh index), and rayon only serves a job from outside its pool once a worker
     // runs out of work — so a name search, or the USN watcher's re-sort, would wait out the whole scan
     // (holding the catalog lock, which stalls the watcher and with it every live update)
-    let complete = match rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).max(2)).thread_name(|i| format!("content-scan-{i}")).build() {
+    match rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).max(2)).thread_name(|i| format!("content-scan-{i}")).build() {
         Ok(pool) => pool.install(scan),
         Err(_) => scan(),
     };
     commit();
     skip_save();
     *SKIP.lock() = None;
-    if complete {
-        mark_complete();
-    }
+    mark_complete();
     BULK_TOTAL.store(0, Relaxed); // done: progress() reports nothing more
     release_writer();
-    complete
 }
 
 /// Drives the content index from live file-change events (see [`crate::infrastructure::ntfs::usn::ChangeEvent`]).
@@ -719,16 +832,19 @@ fn apply(path: &str, w: Waiting) -> bool {
     }
 }
 
-fn flush(any: bool) {
+/// Whether everything applied so far is committed.
+fn flush(any: bool) -> bool {
     if any {
         release_writer(); // commits and closes it, unless the bulk scan is still using it (then commit() below)
-        commit();
     }
+    engine().is_ok_and(|e| e.commit().is_ok())
 }
 
 pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
     std::thread::spawn(move || {
         load_pending();
+        // the waitlist is rewritten once it has grown by this much: most of it has been applied by then
+        let mut compact_at = 4u64 << 20;
         let mut first = std::time::Instant::now();
         let mut recent: std::collections::HashMap<Box<str>, std::time::Instant> = Default::default();
         loop {
@@ -742,6 +858,7 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
                     };
                     if !is_own(&path) {
                         let mut pending = PENDING.lock();
+                        WAITLIST.received(); // under the batch lock, as is the insert below
                         if !worth_keeping(&path, w) {
                             pending.remove(path.as_str());
                             continue;
@@ -771,7 +888,13 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
                     recent.insert(p, now);
                 }
             }
-            flush(any);
+            let size = || std::fs::metadata(pending_path()).map_or(0, |m| m.len());
+            if flush(any) && (churn_due || size() > compact_at) {
+                let since = if churn_due { unix_now() } else { CHURN_SINCE.load(Relaxed) };
+                if let Ok(true) = WAITLIST.compact(since, pending.keys().map(|p| &**p)) {
+                    compact_at = size() * 2 + (4 << 20);
+                }
+            }
             if churn_due {
                 CHURN_SINCE.store(unix_now(), Relaxed);
                 pending.shrink_to_fit(); // the day's churn is gone: its table needn't stay that big
@@ -781,21 +904,16 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
     });
 }
 
-/// Service stop: what's still waiting goes to [`pending_path`] for the next start (indexing it here, hours of hot
-/// files and a day of churn, could take far longer than a stop allows), and if a full pass stands behind the index,
-/// the marker that lets the next start skip its full pass. Keeps the batch lock so no new batch starts before exit.
+/// Service stop: what's still waiting is on disk for the next start (indexing it here, hours of hot files and a day of
+/// churn, could take far longer than a stop allows). Keeps the batch lock so no new batch starts before exit; with a
+/// batch in flight the list just keeps what that batch was working on.
 pub fn shutdown(within: std::time::Duration) {
-    let Some(pending) = PENDING.try_lock_for(within) else { return };
-    let pending = parking_lot::MutexGuard::leak(pending); // never unlocked
-    if !pending.is_empty() {
-        let since = CHURN_SINCE.load(std::sync::atomic::Ordering::Relaxed);
-        let text: String = std::iter::once(since.to_string()).chain(pending.drain().map(|(p, _)| p.into_string())).map(|l| l + "\n").collect();
-        if std::fs::write(pending_path(), text).is_err() {
-            return; // not kept: no marker, so the next start's full pass picks these up
-        }
+    if !checkpoint() {
+        return;
     }
-    if COMPLETE.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = std::fs::write(done_path(), b"");
+    if let Some(pending) = PENDING.try_lock_for(within) {
+        let pending = parking_lot::MutexGuard::leak(pending); // never unlocked
+        let _ = WAITLIST.compact(CHURN_SINCE.load(std::sync::atomic::Ordering::Relaxed), pending.keys().map(|p| &**p));
     }
 }
 
@@ -826,29 +944,26 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Changes still waiting at a clean stop: the churn window's start, then one path per line.
 fn pending_path() -> PathBuf {
     dir().with_file_name("contentchurn.txt")
 }
 
-/// Puts back what the last clean stop left waiting, as it stands now (its events weren't kept). User files land in
+/// Puts back what the last session left waiting, as it stands now (its events weren't kept). User files land in
 /// the first batch (cooldowns don't survive a restart); churn keeps its window.
 fn load_pending() {
-    let text = std::fs::read_to_string(pending_path()).unwrap_or_default();
-    let _ = std::fs::remove_file(pending_path());
-    let mut lines = text.lines();
-    CHURN_SINCE.store(lines.next().and_then(|l| l.parse().ok()).unwrap_or_else(unix_now), std::sync::atomic::Ordering::Relaxed);
-    let mut pending = PENDING.lock();
-    for path in lines {
-        let w = match std::fs::metadata(path) {
+    let mut pending = PENDING.lock(); // from before the list is marked read: a stop now must not rewrite it
+    let (since, paths) = WAITLIST.load();
+    CHURN_SINCE.store(since.unwrap_or_else(unix_now), std::sync::atomic::Ordering::Relaxed);
+    for path in paths {
+        let w = match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {
                 let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
                 Some((mtime, m.len() as i64))
             }
             _ => None,
         };
-        if worth_keeping(path, w) {
-            pending.insert(path.into(), w);
+        if worth_keeping(&path, w) {
+            pending.insert(path.into_boxed_str(), w);
         }
     }
 }
@@ -1008,6 +1123,105 @@ mod tests {
         for (w, p) in big.iter().take(25) {
             println!("BENCH big words={w} {p}");
         }
+    }
+
+    /// A scratch waitlist file, removed on drop.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let p = std::env::temp_dir().join(format!("mosaic-waitlist-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            Temp(p)
+        }
+        fn list(&self) -> Waitlist {
+            let w = Waitlist::at(self.0.clone());
+            w.load();
+            w
+        }
+        /// What a service started now would find waiting.
+        fn after_a_kill(&self) -> Vec<String> {
+            let mut paths = Waitlist::at(self.0.clone()).load().1;
+            paths.sort();
+            paths
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_checkpointed_change_survives_a_kill() {
+        let t = Temp::new("kill");
+        let w = t.list();
+        w.heard(r"C:\a.txt");
+        w.checkpoint().unwrap();
+        w.heard(r"C:\b.txt");
+        w.checkpoint().unwrap();
+        assert_eq!(t.after_a_kill(), [r"C:\a.txt", r"C:\b.txt"]);
+    }
+
+    #[test]
+    fn loading_leaves_the_changes_on_disk() {
+        let t = Temp::new("load");
+        let w = t.list();
+        w.heard(r"C:\a.txt");
+        w.checkpoint().unwrap();
+        t.list();
+        assert_eq!(t.after_a_kill(), [r"C:\a.txt"], "killed again before anything was applied");
+    }
+
+    #[test]
+    fn a_line_torn_by_a_power_cut_does_not_swallow_the_next() {
+        let t = Temp::new("torn");
+        std::fs::write(&t.0, "1700000000\nC:\\a.txt\nC:\\half").unwrap();
+        let w = t.list();
+        w.heard(r"C:\b.txt");
+        w.checkpoint().unwrap();
+        assert!(t.after_a_kill().contains(&r"C:\b.txt".to_string()));
+    }
+
+    #[test]
+    fn applied_changes_are_compacted_away_and_the_churn_window_kept() {
+        let t = Temp::new("compact");
+        let w = t.list();
+        for p in [r"C:\done.txt", r"C:\waiting.txt"] {
+            w.heard(p);
+            w.received();
+        }
+        w.checkpoint().unwrap();
+        assert!(w.compact(1234, [r"C:\waiting.txt"].into_iter()).unwrap());
+        assert_eq!(Waitlist::at(t.0.clone()).load(), (Some(1234), vec![r"C:\waiting.txt".to_string()]));
+    }
+
+    #[test]
+    fn a_change_still_on_its_way_to_the_consumer_blocks_compaction() {
+        let t = Temp::new("inflight");
+        let w = t.list();
+        w.heard(r"C:\on-its-way.txt");
+        w.checkpoint().unwrap();
+        assert!(!w.compact(1, std::iter::empty()).unwrap());
+        assert_eq!(t.after_a_kill(), [r"C:\on-its-way.txt"]);
+    }
+
+    #[test]
+    fn nothing_is_compacted_before_the_last_sessions_changes_are_read() {
+        let t = Temp::new("unread");
+        std::fs::write(&t.0, "1\nC:\\old.txt\n").unwrap();
+        let w = Waitlist::at(t.0.clone());
+        assert!(!w.compact(1, std::iter::empty()).unwrap());
+        assert_eq!(t.after_a_kill(), [r"C:\old.txt"]);
+    }
+
+    #[test]
+    fn the_marker_outlives_the_start_that_trusted_it() {
+        let t = Temp::new("marker");
+        std::fs::write(&t.0, "").unwrap();
+        assert!(trust_marker(&t.0, true));
+        assert!(trust_marker(&t.0, true), "killed and started again");
+        assert!(!trust_marker(&t.0, false));
+        assert!(!t.0.exists(), "an index that can't be trusted loses its marker");
     }
 
     #[test]
