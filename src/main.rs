@@ -437,7 +437,7 @@ fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) 
         *LAST.lock() = Some((key, hits.clone(), error.clone()));
         (hits, error)
     });
-    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp: None, transient: false }
+    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp: None }
 }
 
 fn ext_of(name: &str) -> Option<String> {

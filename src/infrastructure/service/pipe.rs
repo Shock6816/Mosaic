@@ -37,8 +37,6 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_CONNECTED: u32 = 535;
-const ERROR_NO_DATA: u32 = 232;
-const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 
 use crate::wz as wide;
 
@@ -160,30 +158,15 @@ impl PipeCanceller {
     }
 }
 
-/// Instances kept waiting for a client at all times. A client that finds none free is told the pipe is busy; the
-/// window opens a connection for every folder icon and refresh, so bursts of a dozen are ordinary.
-const IDLE_INSTANCES: usize = 16;
-
 /// Hosts the named pipe, creating one instance per accepted connection.
 pub struct PipeServer {
     security: PipeSecurity,
     name: Vec<u16>,
     first: bool,
-    /// Instances already created, waiting for their client.
-    idle: std::collections::VecDeque<HANDLE>,
 }
 
 // The owned descriptor + name are only used on the accepting thread.
 unsafe impl Send for PipeServer {}
-
-impl Drop for PipeServer {
-    fn drop(&mut self) {
-        for h in self.idle.drain(..) {
-            // SAFETY: created by `instance`, closed once.
-            unsafe { CloseHandle(h) };
-        }
-    }
-}
 
 impl PipeServer {
     pub fn new(name: &str) -> Result<Self, String> {
@@ -191,17 +174,18 @@ impl PipeServer {
             security: PipeSecurity::new()?,
             name: wide(name),
             first: true,
-            idle: Default::default(),
         })
     }
 
-    /// One more instance of the pipe. The first is created with `FIRST_PIPE_INSTANCE` so a pre-existing pipe of
+    /// Create a new pipe instance and block until a client connects. The first
+    /// instance is created with `FIRST_PIPE_INSTANCE` so a pre-existing pipe of
     /// the same name (a squatter) causes a clean failure rather than chaining on.
-    fn instance(&mut self) -> io::Result<HANDLE> {
+    pub fn accept(&mut self) -> io::Result<PipeConnection> {
         let mut open_mode = PIPE_ACCESS_DUPLEX;
         if self.first {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
+
         // SAFETY: name is null-terminated; security attrs live in `self`.
         let handle = unsafe {
             CreateNamedPipeW(
@@ -219,49 +203,20 @@ impl PipeServer {
             return Err(last_error());
         }
         self.first = false;
-        Ok(handle)
-    }
 
-    /// Wait for a client. Instances are made ahead of it, so clients that arrive while this one is handed on find
-    /// one waiting, not a pipe that is "busy".
-    pub fn accept(&mut self) -> io::Result<PipeConnection> {
-        loop {
-            while self.idle.len() < IDLE_INSTANCES {
-                match self.instance() {
-                    Ok(h) => self.idle.push_back(h),
-                    // the first one failing is fatal (a squatter); a later one, the ones there are will do
-                    Err(e) if self.idle.is_empty() => return Err(e),
-                    Err(_) => break,
-                }
+        // SAFETY: valid pipe handle; blocking connect (null overlapped).
+        let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+        if connected == 0 {
+            let code = unsafe { GetLastError() };
+            // A client that connected between create and ConnectNamedPipe is fine.
+            if code != ERROR_PIPE_CONNECTED {
+                unsafe { CloseHandle(handle) };
+                return Err(io::Error::from_raw_os_error(code as i32));
             }
-            let handle = self.idle.pop_front().expect("filled above");
-
-            // SAFETY: valid pipe handle; blocking connect (null overlapped).
-            let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
-            if connected == 0 {
-                let code = unsafe { GetLastError() };
-                match code {
-                    // A client that connected between create and ConnectNamedPipe is fine.
-                    ERROR_PIPE_CONNECTED => {}
-                    // One that connected to an idle instance and left before it was reached: on to the next.
-                    ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
-                        unsafe { CloseHandle(handle) };
-                        continue;
-                    }
-                    _ => {
-                        unsafe { CloseHandle(handle) };
-                        return Err(io::Error::from_raw_os_error(code as i32));
-                    }
-                }
-            }
-            return Ok(PipeConnection { handle });
         }
+        Ok(PipeConnection { handle })
     }
 }
-
-/// How long a client waits for a free instance of a pipe that is there. A search that fails for the want of one
-/// shows nothing instead of the folder.
-const BUSY_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Open a single client handle to the pipe, returning the raw Win32 error code
 /// on failure so the caller can decide whether to retry.
@@ -295,16 +250,15 @@ fn open(wname: &[u16]) -> Result<PipeConnection, u32> {
 /// briefly for a free instance, since that means the server *is* present.
 pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeConnection> {
     let wname = wide(name);
-    let began = Instant::now();
-    let deadline = began + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         match open(&wname) {
             Ok(conn) => return Ok(conn),
-            // All instances taken: the server is there and busy, so wait for one to free up — as long as
-            // [`BUSY_PATIENCE`], whatever `timeout` says about a server that isn't there — then make a final attempt.
+            // All instances busy — wait for one to free up, then make a final
+            // attempt once past the deadline rather than spinning forever.
             Err(ERROR_PIPE_BUSY) => {
                 unsafe { WaitNamedPipeW(wname.as_ptr(), 300) };
-                if began.elapsed() >= BUSY_PATIENCE.max(timeout) {
+                if Instant::now() >= deadline {
                     return open(&wname).map_err(|c| io::Error::from_raw_os_error(c as i32));
                 }
             }
@@ -324,65 +278,6 @@ mod tests {
     use crate::infrastructure::service::framing::{
         read_frame, write_frame, MAX_REQUEST, MAX_RESPONSE,
     };
-
-    /// A burst of clients, each trying once and not waiting: every one finds an instance to open.
-    #[test]
-    fn a_burst_of_clients_never_finds_every_instance_taken() {
-        let name = format!(r"\\.\pipe\att-test-burst-{}", std::process::id());
-        let server_name = name.clone();
-        thread::spawn(move || {
-            let mut server = PipeServer::new(&server_name).unwrap();
-            while let Ok(conn) = server.accept() {
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(50)); // being served
-                    drop(conn);
-                });
-            }
-        });
-        thread::sleep(Duration::from_millis(100));
-        let wname = wide(&name);
-        let busy = std::sync::atomic::AtomicUsize::new(0);
-        for _ in 0..40 {
-            let gate = std::sync::Barrier::new(6);
-            thread::scope(|s| {
-                for _ in 0..6 {
-                    s.spawn(|| {
-                        gate.wait();
-                        if open(&wname).err() == Some(ERROR_PIPE_BUSY) {
-                            busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-            thread::sleep(Duration::from_millis(80)); // the server catches up between bursts
-        }
-        assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 0);
-    }
-
-    /// Every instance taken for a while: a client that only wants to connect waits for one, not for 300 ms.
-    #[test]
-    fn a_client_waits_out_a_server_that_has_no_free_instance_for_a_moment() {
-        let name = format!(r"\\.\pipe\att-test-patient-{}", std::process::id());
-        // one instance at a time; handles passed around as numbers
-        fn make(name: &str, max: u32) -> usize {
-            let (wname, security) = (wide(name), PipeSecurity::new().unwrap());
-            unsafe { CreateNamedPipeW(wname.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, max, PIPE_BUFFER, PIPE_BUFFER, 0, security.as_ptr()) as usize }
-        }
-        let only = make(&name, 1);
-        assert!(only != INVALID_HANDLE_VALUE as usize);
-        let first = connect(&name, Duration::ZERO).expect("the one instance"); // taken now
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(900));
-            drop(first);
-            let only = only as HANDLE;
-            unsafe {
-                windows_sys::Win32::System::Pipes::DisconnectNamedPipe(only); // free again, for the next client
-                ConnectNamedPipe(only, ptr::null_mut()); // until it comes
-                CloseHandle(only);
-            }
-        });
-        assert!(connect(&name, Duration::ZERO).is_ok(), "gave up on a busy pipe");
-    }
 
     #[test]
     fn pipe_request_response_roundtrip() {

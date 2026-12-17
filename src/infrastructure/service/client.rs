@@ -35,7 +35,12 @@ impl ServiceClient {
     /// [`SearchResult`] carrying the error, so the UI degrades visibly instead
     /// of silently falling back to a different (local) index mid-session.
     pub fn search(&self, options: &SearchOptions) -> SearchResult {
-        search_outcome(self.exchange(&Request::Search(options.clone())))
+        match self.exchange(&Request::Search(options.clone())) {
+            Ok(Response::Search(result)) => result,
+            Ok(Response::Error(message)) => SearchResult::error(message, 0),
+            Ok(_) => SearchResult::error("unexpected response from service".into(), 0),
+            Err(e) => SearchResult::error(format!("background service unavailable: {e}"), 0),
+        }
     }
 
     /// Full-text content search via the service, which owns the content index — paths, best first.
@@ -75,32 +80,8 @@ impl ServiceClient {
     }
 }
 
-/// What a search over the pipe came to. A pipe that can't be reached right now is not an answer about the files:
-/// the window keeps what it shows and asks again.
-fn search_outcome(reply: io::Result<Response>) -> SearchResult {
-    match reply {
-        Ok(Response::Search(result)) => result,
-        Ok(Response::Error(message)) => SearchResult::error(message, 0),
-        Ok(_) => SearchResult::unavailable("unexpected response from service".into()),
-        Err(e) => SearchResult::unavailable(format!("background service unavailable: {e}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pipe_that_failed_is_unavailable_not_empty() {
-        let down = search_outcome(Err(io::Error::from_raw_os_error(231)));
-        assert!(down.transient && down.error.is_some() && down.hits.is_empty());
-        assert!(search_outcome(Ok(Response::Pong { protocol_version: 1 })).transient);
-        // the service answered: a bad query is its answer, however it reads
-        let bad = search_outcome(Ok(Response::Error("regex: unclosed group".into())));
-        assert!(!bad.transient && bad.error.is_some());
-        assert!(!search_outcome(Ok(Response::Search(SearchResult::default()))).transient);
-    }
-
     /// Round trips against the installed service: `cargo test --release bench_service -- --ignored --nocapture`
     #[test]
     #[ignore]
